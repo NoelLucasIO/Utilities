@@ -1,0 +1,12 @@
+[Unit]
+Description=Re-modeset the Odyssey G9 after it wakes (nvidia-drm flip-timeout workaround)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/g9-wake-fix
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
