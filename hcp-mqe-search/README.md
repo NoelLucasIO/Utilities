@@ -11,16 +11,22 @@ with nothing to install.
 
 ## Setup
 
-1. **HCP side.** In the System Management Console, under Services → Search, enable the metadata query
-   API and indexing (and indexing of custom metadata to search it). Allow search on the tenant, enable
-   search and indexing on the namespace, and give the user **Read** and **Search** on the namespace.
+1. **HCP side.**
+   - System Management Console → Services → Search: enable the metadata query API and indexing (and
+     indexing of custom metadata to search it).
+   - Tenant: allow search.
+   - Namespace → Services → Search: enable search and indexing. To search inside custom metadata, also
+     enable **indexing of custom metadata** and **full custom metadata indexing**; without the last one,
+     objects show as having custom metadata but its contents can't be searched.
+   - User: **Read** and **Search** on the namespace.
 2. **Settings file.** Copy the example and fill it in. It holds the password, so keep it private:
 
    ```bash
    install -Dm600 hcp.env.example ~/.config/hcp-mqe/hcp.env
    ```
 
-   Set `HCP_HASH` to the account's password hash scheme in HCP: `md5` (HCP's default) or `sha256`.
+   Set `HCP_HASH` to the account's password hash scheme in HCP: `md5` (HCP's default) or `sha256`
+   (an option from HCP 10.1; earlier versions use MD5 only).
    **A wrong scheme fails exactly like a wrong password, and HCP disables an account after 5 failed
    logins.** If the first command fails with HTTP 403, check the settings before running it again.
 
@@ -33,7 +39,8 @@ Any setting can also come from an `HCP_*` environment variable or an option (`--
 # Find objects
 hcp-mqe-search.py objects --name '*.pdf' --size-min 10MB
 hcp-mqe-search.py objects --path /reports/2026 --ingested-after 7d --sort size --order desc
-hcp-mqe-search.py objects --custom-metadata department=finance --format csv -o finance.csv
+hcp-mqe-search.py objects --custom-metadata INV-4242 --format csv -o invoice.csv
+hcp-mqe-search.py objects --custom-metadata-element department=finance
 hcp-mqe-search.py objects --name '*.log' --count
 
 # Deleted objects (and other operations)
@@ -71,7 +78,8 @@ Criteria are combined: an object must match all of them.
 | `--path FOLDER` | Objects anywhere under a folder | `+objectPath:"/FOLDER/*"` |
 | `--size-min`, `--size-max` | Size in bytes, or with K, M, G, T (binary units) | `+size:[min TO max]` |
 | `--ingested-after`, `--ingested-before` | A date (`2026-12-01`, `2026-12-01T08:00:00Z`) or an age (`7d`, `12h`) | `+ingestTime:[from TO to]` |
-| `--custom-metadata ELEMENT=VALUE` | Custom metadata containing `<ELEMENT>VALUE</ELEMENT>` | `+customMetadataContent:"ELEMENT.VALUE.ELEMENT"` |
+| `--custom-metadata TEXT` | Words or a phrase anywhere in the custom metadata (`INV-4242`, `'Acme Test'`) | `+customMetadataContent:"TEXT"` |
+| `--custom-metadata-element ELEMENT=VALUE` | `<ELEMENT>VALUE</ELEMENT>`, for one-word values | `+customMetadataContent:"ELEMENT.VALUE.ELEMENT"` |
 | `--query 'RAW'` | Any MQE criteria, added as they are | `+(RAW)` |
 
 With a namespace set, every query is limited to it (`+namespace:"namespace.tenant"`). Leave the namespace
@@ -88,16 +96,18 @@ any size. It takes the same criteria, for example `report --path /archive`.
 
 ## Things HCP does that you should know
 
-Found while testing against HCP 10.1, except where noted:
+Found while testing against HCP 10.1:
 
 - **No `AND` or `OR` keywords.** Mark each required criterion with `+` and each excluded one with `-`:
   `--query '+hold:true -size:[0 TO 1024]'`. A query written with `AND` runs but matches far too much.
   The script warns when it sees `AND` or `OR`.
 - **No wildcard at the start of `utf8Name`.** `utf8Name:*.pdf` is rejected, which is why `--name`
   matches the end of `objectPath` instead.
-- **Custom metadata is indexed as `element.value.element`**, according to the API reference:
-  `<department>Accounting</department>` is found with `customMetadataContent:"department.Accounting.department"`.
-  This is the one criterion not yet confirmed against a live system.
+- **Searching custom metadata by element works for one-word values only.** The API reference's
+  `element.value.element` form (`department.finance.department`) matches `<department>finance</department>`,
+  but values containing hyphens or spaces (`INV-4242`, `Acme Test`) are split in ways that don't match by
+  element. Plain text search (`--custom-metadata`) finds them reliably; the script warns when an element
+  value isn't a single word.
 - **Operation queries leave out the last couple of minutes.** A deletion made just now shows up a few
   minutes later.
 - **`disposition` isn't accepted as an operation type** (HTTP 400), so `--type` offers `create`,
@@ -120,5 +130,5 @@ Found while testing against HCP 10.1, except where noted:
 ## Tested on
 
 HCP 10.1.1.14 behind an Ivanti vTM load balancer, with a test namespace of known objects: name, folder,
-size, date, combined and raw criteria, sorting, paging of objects and operations, `--max`, CSV and JSON
+size, date, custom metadata (text and element), combined and raw criteria, sorting, paging of objects and operations, `--max`, CSV and JSON
 output, the report totals, deleted-object records, and a wrong password (one clear error, one failed login).

@@ -235,10 +235,18 @@ def build_query(namespace, args):
         hi = int(args.ingested_before.timestamp()) if args.ingested_before else "*"
         terms.append(f"+ingestTime:[{lo} TO {hi}]")
     if args.custom_metadata:
-        # HCP indexes <number>INV-1</number> as "number.INV-1.number".
-        element, sep, value = args.custom_metadata.partition("=")
-        token = f"{element}.{value}.{element}" if sep else args.custom_metadata
-        terms.append(f"+customMetadataContent:{quoted(token)}")
+        # Words or a phrase anywhere in the custom metadata (values and element names).
+        terms.append(f"+customMetadataContent:{quoted(args.custom_metadata)}")
+    if args.custom_metadata_element:
+        # HCP indexes <department>finance</department> as "department.finance.department". Tested
+        # reliable for single-word values only: values with hyphens or spaces are split differently.
+        element, sep, value = args.custom_metadata_element.partition("=")
+        if not sep or not element or not value:
+            raise SystemExit("--custom-metadata-element takes ELEMENT=VALUE, e.g. department=finance")
+        if re.search(r"[^\w]", value):
+            print("warning: values with spaces or punctuation often don't match by element; "
+                  "try --custom-metadata with just the value", file=sys.stderr)
+        terms.append(f"+customMetadataContent:{quoted(f'{element}.{value}.{element}')}")
     if args.query:
         if re.search(r"\s(AND|OR)\s", args.query):
             print("warning: MQE has no AND/OR keywords; mark each required criterion with + "
@@ -470,8 +478,10 @@ def main(argv=None):
     c.add_argument("--size-max", type=parse_size, help="maximum size, e.g. 1G")
     c.add_argument("--ingested-after", type=parse_time, help="date/time or age, e.g. 2026-01-01 or 7d")
     c.add_argument("--ingested-before", type=parse_time, help="date/time or age")
-    c.add_argument("--custom-metadata", metavar="ELEMENT=VALUE",
-                   help="custom metadata element value, e.g. department=finance for <department>finance</department>")
+    c.add_argument("--custom-metadata", metavar="TEXT",
+                   help="words or a phrase in the custom metadata, e.g. INV-4242 or 'Acme Test'")
+    c.add_argument("--custom-metadata-element", metavar="ELEMENT=VALUE",
+                   help="an element with a one-word value, e.g. department=finance")
     c.add_argument("--query", help="extra raw MQE criteria; use + for each required term, e.g. '+hold:true'")
 
     p = argparse.ArgumentParser(prog="hcp-mqe-search", description=__doc__.split("\n\n")[0],
