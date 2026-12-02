@@ -11,5 +11,6 @@ own folder with a README covering what it fixes, how to install it, and how to r
 | [g9-wake-fix](g9-wake-fix/) | Clears flickering and corrupted frames on a DisplayPort monitor after it wakes, on NVIDIA + KDE Plasma (Wayland), by forcing a modeset when the monitor reconnects. |
 | [ad-ldaps-cert-check](ad-ldaps-cert-check/) | Finds every Active Directory domain controller through DNS and checks its LDAPS certificate for expiry, trust and name match, with CSV/JSON output and exit codes for automation. |
 | [ssl-pfx-converter](ssl-pfx-converter/) | Breaks a PFX/P12 bundle (for example a Venafi download) into its private key, certificate, root and intermediate CAs, and a full chain, with legacy-encryption handling and a key/certificate match check. |
+| [hcp-mqe-search](hcp-mqe-search/) | Searches Hitachi Content Platform namespaces with the Metadata Query API (name, folder, size, date, custom metadata), lists deleted objects, and summarizes a namespace by size, age and file type. No dependencies. |
 
 Author: Noel Lucas
