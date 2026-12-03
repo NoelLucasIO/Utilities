@@ -12,6 +12,6 @@ own folder with a README covering what it fixes, how to install it, and how to r
 | [ad-ldaps-cert-check](ad-ldaps-cert-check/) | Finds every Active Directory domain controller through DNS and checks its LDAPS certificate for expiry, trust and name match, with CSV/JSON output and exit codes for automation. |
 | [ssl-pfx-converter](ssl-pfx-converter/) | Breaks a PFX/P12 bundle (for example a Venafi download) into its private key, certificate, root and intermediate CAs, and a full chain, with legacy-encryption handling and a key/certificate match check. |
 | [hcp-mqe-search](hcp-mqe-search/) | Searches Hitachi Content Platform namespaces with the Metadata Query API (name, folder, size, date, custom metadata), lists deleted objects, and summarizes a namespace by size, age and file type. No dependencies. |
-| [hcp-mcp](hcp-mcp/) | MCP server giving Claude safe access to Hitachi Content Platform: data browsing, metadata search, admin, health and capacity reporting, with dry-run-first changes and lockout-safe authentication. |
+| [hcp-mcp](hcp-mcp/) | MCP server giving Claude safe access to Hitachi Content Platform: data browsing, metadata search, admin, capacity and replication health reporting across one or more clusters, with dry-run-first changes and lockout-safe authentication. [Write-up](https://ai.noellucas.io/hcp-mcp.html). |
 
 Author: Noel Lucas
