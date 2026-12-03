@@ -87,6 +87,20 @@ My lab deployment (Ansible/AAP, rootless Quadlets behind Nginx Proxy Manager) is
   treats any 403 without an error message as a failed login. There is no cluster-capacity call
   (`/storage`, `/system` and `/nodes` are 404), so `cluster_info` sums the tenants.
 
+## Tested against
+
+HCP 10.1.1.14 (single node, behind an Ivanti vTM with a private-CA certificate), 2026-12-03:
+
+| Profile | Verified live |
+|---|---|
+| data | `ping`, `list_objects`, `mqe_object_query` (namespace, size, sort, table output), `put_object` dry run then confirm, `stat_object`, `delete_object` dry run then confirm |
+| admin | `ping`, `list_tenants`, `list_namespaces`, `capacity_report` (markdown, redacted), `create_namespace` dry run (with the system-administration pre-check) |
+
+Found and fixed while testing: HCP rejects a bare `*` query; a tenant user's `/proc` namespace
+listing returns a bare 403 (same as a wrong password, so the lockout guard treats bare 403s after a
+good login as refusals, latching on two in a row); replication link names can contain spaces; a
+private CA needs `HCP_CA_FILE`. HCP 10.1 can't use an EC certificate for itself (RSA only).
+
 ## Development
 
 ```bash

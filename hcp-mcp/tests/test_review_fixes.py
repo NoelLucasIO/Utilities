@@ -293,3 +293,55 @@ async def test_list_namespaces_403_explains(cluster):
     with pytest.raises(ToolError, match="admin profile"):
         await mcp.call_tool("list_namespaces", {})
     assert rt.latched() == {"lab": False}
+
+
+# --- Task 10 live-test findings -------------------------------------------------------------
+def test_redact_tenant_named_like_the_user_keeps_user_label(admin_cluster):
+    """Operator's choice: a tenant that shares the account's name shows as user-N, so the name
+    never appears in redacted output under any label."""
+    from hcp_mcp.config import ClusterConfig
+    c = ClusterConfig(**{**admin_cluster.__dict__, "user": "acme"})
+    out = Redactor.for_cluster(c, ["dev"], tenants=["acme", "other"]).redact("acme/dev other")
+    assert out == "user-1/namespace-1 tenant-1" and "acme" not in out
+
+
+@respx.mock
+async def test_replication_link_name_with_space_is_encoded(admin_cluster):
+    respx.get(f"{BASE}/services/replication").mock(return_value=httpx.Response(200, json={"network": "x"}))
+    respx.get(f"{BASE}/services/replication/links").mock(return_value=httpx.Response(200, json={"name": ["HCP01-HCP02 AA"]}))
+    link = respx.get(f"{BASE}/services/replication/links/HCP01-HCP02%20AA").mock(
+        return_value=httpx.Response(200, json={"name": "HCP01-HCP02 AA", "type": "ACTIVE_ACTIVE"}))
+    out = await mapi.replication(HcpClient(admin_cluster, sleep=no_sleep), admin_cluster)
+    assert link.called and out["links"][0]["type"] == "ACTIVE_ACTIVE"
+
+
+def test_link_name_cannot_escape_the_path():
+    with pytest.raises(ValueError):
+        mapi.link_path("../../tenants")
+
+
+@respx.mock
+async def test_mqe_markdown_uses_compact_columns(cluster):
+    row = {"urlName": "u", "utf8Name": "a.pdf", "objectPath": "/d/a.pdf", "size": 5, "ingestTimeString": "t",
+           "hold": False, "retentionString": "Deletion Allowed", "customMetadata": True, "replicated": True,
+           "uid": 0, "gid": 0, "permissions": 555, "acl": False}
+    respx.post("https://t1.hcp.example.com/query").mock(return_value=httpx.Response(200, json={
+        "queryResult": {"resultSet": [row], "status": {"code": "COMPLETE", "totalResults": 1}}}))
+    mcp, _ = server_for(cluster, "data")
+    out = (await mcp.call_tool("mqe_object_query", {"namespace": "dev", "format": "markdown"})).content[0].text
+    header = out.splitlines()[0]
+    assert "objectPath" in header and "size" in header and "uid" not in header and "acl" not in header
+
+
+def test_redact_bare_hostnames_in_host_fields(admin_cluster):
+    """Replication link details carry the peer cluster and transport hosts as bare values."""
+    link = {"linkName": "HCP01-HCP02 AA", "masterClusterName": "hcp.example.com",
+            "nonMasterClusterName": "hcp02.lab.example.org",
+            "transportConfig": {"localHostNames": ["192.0.2.5"], "remoteHostNames": ["hcp02-node.lab.example.org"],
+                                "remotePort": "5748"},
+            "currentPerformanceLevel": "MEDIUM"}
+    out = Redactor.for_cluster(admin_cluster, []).redact(link)
+    flat = json.dumps(out)
+    assert "example.org" not in flat and "hcp.example.com" not in flat and "192.0.2.5" not in flat
+    assert out["nonMasterClusterName"].startswith("host-") and out["masterClusterName"] == "cluster-A"
+    assert out["currentPerformanceLevel"] == "MEDIUM" and out["transportConfig"]["remotePort"] == "5748"

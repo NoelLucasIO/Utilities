@@ -42,6 +42,9 @@ def render(rows: List[dict], fmt: Format) -> Union[str, List[dict]]:
 _IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 _URL_HOST = re.compile(r"(?<=://)([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)")
 _VERSION_KEY = re.compile(r"version", re.I)
+# Fields whose values are host or cluster names even without a URL around them.
+_HOST_KEY = re.compile(r"(cluster_?name|host_?names?|hostname|^host$|fqdn|system_?name|domain)$", re.I)
+_FQDN = re.compile(r"^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$")
 
 
 class Redactor:
@@ -64,6 +67,7 @@ class Redactor:
         if cluster.tenant:
             names[cluster.tenant] = "tenant"
         for t in tenants:
+            # setdefault: a tenant named like the account keeps the user-N label (operator's choice)
             names.setdefault(t, "tenant")
         for n in extra_names:
             names.setdefault(n, "namespace")
@@ -91,7 +95,11 @@ class Redactor:
         """Values only: dict keys are field names and stay as they are. Values of *version*
         fields keep dotted numbers (an HCP version like 10.1.1.14 is not an IP)."""
         if isinstance(obj, str):
-            return self._text(obj, ips=not _VERSION_KEY.search(_key))
+            out = self._text(obj, ips=not _VERSION_KEY.search(_key))
+            if (_HOST_KEY.search(_key) and _FQDN.match(out) and "cluster-A" not in out
+                    and not _IPV4.fullmatch(out) and not out.startswith("10.0.0.")):
+                out = self._placeholder(out.lower(), "host")
+            return out
         if isinstance(obj, dict):
             return {k: self.redact(v, k if isinstance(k, str) else "") for k, v in obj.items()}
         if isinstance(obj, (list, tuple)):

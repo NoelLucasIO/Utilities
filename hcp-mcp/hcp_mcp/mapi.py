@@ -22,6 +22,7 @@ Writes (Task 7): PUT /tenants?username=&password=&forcePasswordChange=,
 from __future__ import annotations
 
 import re
+from urllib.parse import quote
 from typing import Any, List, Optional
 
 from .client import HcpClient
@@ -39,6 +40,13 @@ def base(cluster: ClusterConfig) -> str:
 def tenant_path(tenant: str, namespace: Optional[str] = None) -> str:
     path = f"/tenants/{names.name(tenant, 'tenant')}"
     return path + (f"/namespaces/{names.name(namespace, 'namespace')}" if namespace is not None else "")
+
+
+def link_path(link: str) -> str:
+    """Replication link names may contain spaces; they only ever go into the URL path."""
+    if not link or "/" in link or link in (".", "..") or any(ord(ch) < 32 for ch in link):
+        raise ValueError(f"invalid replication link name {link!r}")
+    return "/services/replication/links/" + quote(link, safe="")
 
 
 def parse_quota(text: Any) -> Optional[int]:
@@ -104,5 +112,5 @@ async def node_statistics(client: HcpClient, cluster: ClusterConfig) -> dict:
 async def replication(client: HcpClient, cluster: ClusterConfig) -> dict:
     service = await get(client, cluster, "/services/replication")
     links = (await get(client, cluster, "/services/replication/links")).get("name", [])
-    details = [await get(client, cluster, f"/services/replication/links/{names.name(n, 'link')}") for n in links]
+    details = [await get(client, cluster, link_path(n)) for n in links]
     return {"service": service, "links": details}

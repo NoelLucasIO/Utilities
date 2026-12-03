@@ -14,6 +14,7 @@ from .output import Redactor, render
 from .runtime import Runtime
 
 Fmt = Literal["json", "markdown", "csv"]
+TABLE_COLUMNS = ("objectPath", "size", "ingestTimeString", "retentionString", "hold", "customMetadata", "replicated")
 
 
 def _shape(rt: Runtime, cluster_name: Optional[str], rows: List[dict], fmt: Fmt, redact: bool,
@@ -127,7 +128,9 @@ def register_data_tools(mcp: MCPServer, rt: Runtime) -> None:
         res["warnings"] = warnings + res["warnings"]
         names = [namespace] if namespace else []
         if format != "json":
-            return _shape(rt, cluster, res["results"], format, redact, names)
+            # Tables get the columns a person reads; json keeps everything HCP returned.
+            rows = [{k: r.get(k) for k in TABLE_COLUMNS} for r in res["results"]]
+            return _shape(rt, cluster, rows, format, redact, names)
         return Redactor.for_cluster(c, names).redact(res) if redact else res
 
     @mcp.tool()
