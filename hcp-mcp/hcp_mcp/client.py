@@ -74,6 +74,7 @@ class HcpClient:
         self.latched = False
         self.latch_reason: Optional[str] = None
         self._verified = False
+        self._bare_403s = 0
         self._lock = asyncio.Lock()
         self._sleep = sleep
         self._state = os.path.join(state_dir, f"latch-{cluster.name}.json") if state_dir else None
@@ -152,6 +153,14 @@ class HcpClient:
                 await self._sleep(RETRY_DELAYS[attempt])
                 attempt += 1
                 continue
+            bare_403 = resp.status_code == 403 and not resp.headers.get("X-HCP-ErrorMessage")
+            if bare_403 and self._verified and self._bare_403s == 0:
+                # HCP answers a permission refusal (e.g. /proc for a tenant user) with the same bare
+                # 403 as a wrong password. With a login already proven this run, take the first one
+                # as a refusal; a second in a row (no success between) latches. Worst case if the
+                # password changed underneath: 2 failed logins.
+                self._bare_403s = 1
+                raise HcpError(403, None, method, url)
             if is_auth_failure(resp):
                 self.latched = True
                 self._verified = False
@@ -161,6 +170,7 @@ class HcpClient:
                                   f"(HTTP {resp.status_code}); no further requests will be sent")
             if resp.status_code < 500:
                 self._verified = True
+                self._bare_403s = 0
             if resp.status_code >= 500 and attempt < len(RETRY_DELAYS):
                 await self._sleep(RETRY_DELAYS[attempt])
                 attempt += 1

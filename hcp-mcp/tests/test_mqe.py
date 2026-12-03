@@ -25,7 +25,7 @@ def test_query_body_namespace_clause():
 def test_size_range():
     q, _ = mqe.build_query(None, size_min=1024)
     assert q == "+size:[1024 TO *]"
-    assert mqe.build_query(None)[0] == "*"
+    assert mqe.build_query(None)[0] == mqe.MATCH_ALL
 
 
 def test_ingest_range_uses_epoch_seconds():

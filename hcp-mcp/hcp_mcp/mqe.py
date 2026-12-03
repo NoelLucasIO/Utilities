@@ -17,6 +17,8 @@ from .config import ClusterConfig
 
 TRANSACTIONS = ("create", "delete", "purge", "prune")  # HCP 10.1 rejects "disposition" (HTTP 400)
 RECENT_WRITE_WINDOW = 600
+# Matches every object. HCP 10.1 rejects "*" alone ("Leading wildcard is not allowed").
+MATCH_ALL = "+size:[0 TO *]"
 
 
 def quoted(value: str) -> str:
@@ -66,7 +68,7 @@ def build_query(namespace_full: Optional[str], *, name: Optional[str] = None,
             warnings.append("MQE has no AND/OR keywords; mark each required criterion with + "
                             "(e.g. '+hold:true +size:[0 TO 1000]')")
         terms.append(f"+({raw})")
-    return (" ".join(terms) if terms else "*"), warnings
+    return (" ".join(terms) if terms else MATCH_ALL), warnings
 
 
 def _url(cluster: ClusterConfig) -> str:

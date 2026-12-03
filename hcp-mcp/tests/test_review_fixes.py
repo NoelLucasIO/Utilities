@@ -226,3 +226,70 @@ def test_ca_file_missing_fails_at_startup(tmp_path):
 def test_no_ca_file_uses_default_verification(cluster):
     from hcp_mcp.client import tls_verify
     assert tls_verify(cluster) is True
+
+
+# --- Task 10: HCP 10.1 rejects a query that is just "*" (leading wildcard) -------------------
+def test_match_all_query_has_no_leading_wildcard():
+    from hcp_mcp import mqe
+    q, _ = mqe.build_query(None)
+    assert not q.lstrip("+(").startswith("*") and q == mqe.MATCH_ALL
+
+
+@respx.mock
+async def test_ping_query_has_no_leading_wildcard(cluster):
+    route = respx.post("https://t1.hcp.example.com/query").mock(return_value=httpx.Response(200, json={
+        "queryResult": {"resultSet": [], "status": {"code": "COMPLETE", "totalResults": 0}}}))
+    mcp, _ = server_for(cluster, "data")
+    await mcp.call_tool("ping", {})
+    q = json.loads(route.calls[0].request.content)["object"]["query"]
+    assert not q.lstrip("+(").startswith("*")
+
+
+# --- Task 10: bare 403s after a verified login are permission refusals, bounded ----------------
+async def test_bare_403_after_verified_login_is_permission_error(cluster):
+    from hcp_mcp.client import HcpError
+    responses = iter([httpx.Response(200), httpx.Response(403), httpx.Response(200), httpx.Response(403)])
+    c = HcpClient(cluster, sleep=no_sleep, transport=httpx.MockTransport(lambda r: next(responses)))
+    await c.request("GET", f"{NS}/")
+    with pytest.raises(HcpError) as ei:
+        await c.request("GET", "https://t1.hcp.example.com/proc")
+    assert ei.value.status == 403 and not c.latched
+    await c.request("GET", f"{NS}/")             # a success in between resets the count
+    with pytest.raises(HcpError):
+        await c.request("GET", "https://t1.hcp.example.com/proc")
+    assert not c.latched
+
+
+async def test_two_bare_403s_in_a_row_latch(cluster):
+    from hcp_mcp.client import HcpError
+    sent = []
+    responses = iter([httpx.Response(200), httpx.Response(403), httpx.Response(403), httpx.Response(200)])
+    c = HcpClient(cluster, sleep=no_sleep,
+                  transport=httpx.MockTransport(lambda r: sent.append(r) or next(responses)))
+    await c.request("GET", f"{NS}/")
+    with pytest.raises(HcpError):
+        await c.request("GET", f"{NS}/a")
+    with pytest.raises(AuthLatched):
+        await c.request("GET", f"{NS}/b")
+    with pytest.raises(AuthLatched):
+        await c.request("GET", f"{NS}/c")
+    assert len(sent) == 3 and c.latched
+
+
+async def test_bare_403_before_any_success_latches_immediately(cluster):
+    c = HcpClient(cluster, sleep=no_sleep, transport=httpx.MockTransport(lambda r: httpx.Response(403)))
+    with pytest.raises(AuthLatched):
+        await c.request("GET", f"{NS}/")
+    assert c.latched
+
+
+@respx.mock
+async def test_list_namespaces_403_explains(cluster):
+    respx.post("https://t1.hcp.example.com/query").mock(return_value=httpx.Response(200, json={
+        "queryResult": {"resultSet": [], "status": {"code": "COMPLETE", "totalResults": 0}}}))
+    respx.get("https://t1.hcp.example.com/proc").mock(return_value=httpx.Response(403))
+    mcp, rt = server_for(cluster, "data")
+    await mcp.call_tool("ping", {})
+    with pytest.raises(ToolError, match="admin profile"):
+        await mcp.call_tool("list_namespaces", {})
+    assert rt.latched() == {"lab": False}

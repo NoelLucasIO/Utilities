@@ -8,6 +8,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from . import mqe, rest
+from .client import HcpError
 from .guard import check_allowlist, dry_run
 from .output import Redactor, render
 from .runtime import Runtime
@@ -29,14 +30,24 @@ def register_data_tools(mcp: MCPServer, rt: Runtime) -> None:
         """One authenticated request (a count-only metadata query) to check reachability and the
         login. If it fails, all further calls stop until the credential is fixed."""
         c, cl = rt.cluster(cluster), rt.client(cluster)
-        res = await rt.run("ping", mqe.object_query(cl, c, query="*", count=0))
+        res = await rt.run("ping", mqe.object_query(cl, c, query=mqe.MATCH_ALL, count=0))
         return {"ok": True, "cluster": c.name, "tenant": c.tenant, "objects_visible": res["total"]}
 
     @mcp.tool()
     async def list_namespaces(cluster: str = "lab", format: Fmt = "json", redact: bool = False) -> Any:
         """Namespaces this account can access, with versioning/search/retention settings."""
         c = rt.cluster(cluster)
-        rows = await rt.run("list_namespaces", rest.list_namespaces(rt.client(cluster), c))
+
+        async def listing():
+            try:
+                return await rest.list_namespaces(rt.client(cluster), c)
+            except HcpError as exc:
+                if exc.status == 403:
+                    raise ToolError("HCP refused the namespace listing (/proc) for this account (HTTP 403). "
+                                    "Use the admin profile's list_namespaces(tenant), or name the namespace "
+                                    f"directly; this cluster's writable namespaces: {', '.join(c.write_allowlist)}") from None
+                raise
+        rows = await rt.run("list_namespaces", listing())
         return _shape(rt, cluster, rows, format, redact, [r["name"] for r in rows])
 
     @mcp.tool()
