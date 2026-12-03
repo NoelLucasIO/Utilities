@@ -1,3 +1,4 @@
 # Pinned; the image is rebuilt when this file or hcp_mcp/ changes.
 mcp==2.3.0
 uvicorn==0.54.0
+httpx==0.29.0
