@@ -25,7 +25,7 @@ import re
 from urllib.parse import quote
 from typing import Any, List, Optional
 
-from .client import HcpClient
+from .client import HcpClient, HcpError
 from .config import ClusterConfig
 from . import names
 
@@ -112,5 +112,16 @@ async def node_statistics(client: HcpClient, cluster: ClusterConfig) -> dict:
 async def replication(client: HcpClient, cluster: ClusterConfig) -> dict:
     service = await get(client, cluster, "/services/replication")
     links = (await get(client, cluster, "/services/replication/links")).get("name", [])
-    details = [await get(client, cluster, link_path(n)) for n in links]
+    details = []
+    for n in links:
+        # verbose=true adds status, statusMessage, suspended and live statistics.
+        link = await get(client, cluster, link_path(n), {"verbose": "true"})
+        try:
+            content = await get(client, cluster, link_path(n) + "/content")
+            link["tenants"] = list((content.get("tenants") or {}).get("name", []))
+        except HcpError as e:
+            if e.status != 404:
+                raise
+            link["tenants"] = None  # no content resource on this HCP version
+        details.append(link)
     return {"service": service, "links": details}

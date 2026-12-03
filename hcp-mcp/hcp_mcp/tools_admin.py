@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, List, Literal, Optional
 
 import os
+import time
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -15,6 +16,7 @@ from .capacity import build_report
 from .client import HcpError
 from .guard import dry_run
 from .output import Redactor, render
+from .replication import link_health
 from .runtime import Runtime
 
 Fmt = Literal["json", "markdown", "csv"]
@@ -80,10 +82,20 @@ def register_admin_read_tools(mcp: MCPServer, rt: Runtime) -> None:
         return _out(rt, cluster, out, "json", redact, [], [])
 
     @mcp.tool()
-    async def replication_status(cluster: Optional[str] = None, redact: bool = False) -> dict:
-        """Replication service settings and links (read-only)."""
+    async def replication_status(cluster: Optional[str] = None, max_lag_minutes: float = 30,
+                                 redact: bool = False) -> dict:
+        """Replication links with live health: status and message, suspended, how long since the
+        link was last fully up to date (lag_minutes), objects/bytes pending each way, errors, and
+        the tenants each link carries. `warnings` lists anything that needs attention (status not
+        GOOD, suspended, errors, lag past max_lag_minutes); `ok` is true when there are none.
+        Read-only."""
         out = await rt.run("replication_status", mapi.replication(rt.client(cluster), rt.cluster(cluster)))
-        return _out(rt, cluster, out, "json", redact, [], [])
+        now_ms = int(time.time() * 1000)
+        out["health"] = [link_health(link, link.get("tenants"), now_ms, max_lag_minutes) for link in out["links"]]
+        out["warnings"] = [f"{h['name']}: {w}" for h in out["health"] for w in h["warnings"]]
+        out["ok"] = not out["warnings"]
+        tenants = sorted({t for h in out["health"] for t in (h["tenants"] or [])})
+        return _out(rt, cluster, out, "json", redact, tenants, [])
 
     @mcp.tool()
     async def cluster_info(cluster: Optional[str] = None, redact: bool = False) -> dict:

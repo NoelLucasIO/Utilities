@@ -87,17 +87,27 @@ My lab deployment (Ansible/AAP, rootless Quadlets behind Nginx Proxy Manager) is
   treats any 403 without an error message as a failed login. There is no cluster-capacity call
   (`/storage`, `/system` and `/nodes` are 404), so `cluster_info` sums the tenants, and
   `/nodes/statistics` returns an empty node list (`node_health` says so; use the SMC for node health).
+- Replication: a link fetched with `?verbose=true` adds `status`, `statusMessage`, `suspended` and
+  live `statistics` (up to date as of, objects/bytes pending each way, errors);
+  `/services/replication/links/<name>/content` lists the tenants it carries. `replication_status`
+  turns these into per-link health and warnings. An idle active-active link normally sits a few
+  minutes behind, so lag only warns past `max_lag_minutes` (default 30). Active-active replicates
+  metadata first and pulls object data lazily (or on a read at the other side), so data shows up
+  as "pending remote" for a while. Replacing either cluster's SSL certificate breaks link
+  discovery until the new certificate is re-exchanged with the partner.
 - Object HEAD: `X-HCP-Custom-Metadata` (hyphenated) and an epoch `X-HCP-IngestTime`; `stat_object`
   reports the time in ISO 8601 UTC.
 
 ## Tested against
 
-HCP 10.1.1.14 (single node, behind an Ivanti vTM with a private-CA certificate), 2026-12-03:
+HCP 10.1.1.14, two single-node clusters with an active-active replication link (one behind an
+Ivanti vTM, one direct; private-CA certificates), 2026-12-03:
 
 | Profile | Verified live |
 |---|---|
 | data | `ping`, `list_objects`, `mqe_object_query` (namespace, size, sort, table output), `put_object` dry run then confirm, `stat_object`, `delete_object` dry run then confirm |
-| admin | `ping`, `list_tenants`, `list_namespaces`, `capacity_report` (markdown, redacted), `create_namespace` dry run (with the system-administration pre-check) |
+| admin | `ping`, `list_tenants`, `list_namespaces`, `capacity_report` (markdown, redacted), `create_namespace` dry run (with the system-administration pre-check), `replication_status` (link health) |
+| both clusters | the same tools with `cluster=`; a second tenant on one cluster as its own data entry; writes on each side seen on the other |
 
 Found and fixed while testing: HCP rejects a bare `*` query; a tenant user's `/proc` namespace
 listing returns a bare 403 (same as a wrong password, so the lockout guard treats bare 403s after a

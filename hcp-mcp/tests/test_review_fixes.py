@@ -311,8 +311,10 @@ async def test_replication_link_name_with_space_is_encoded(admin_cluster):
     respx.get(f"{BASE}/services/replication/links").mock(return_value=httpx.Response(200, json={"name": ["HCP01-HCP02 AA"]}))
     link = respx.get(f"{BASE}/services/replication/links/HCP01-HCP02%20AA").mock(
         return_value=httpx.Response(200, json={"name": "HCP01-HCP02 AA", "type": "ACTIVE_ACTIVE"}))
+    content = respx.get(f"{BASE}/services/replication/links/HCP01-HCP02%20AA/content").mock(
+        return_value=httpx.Response(200, json={"tenants": {"name": ["t1"]}}))
     out = await mapi.replication(HcpClient(admin_cluster, sleep=no_sleep), admin_cluster)
-    assert link.called and out["links"][0]["type"] == "ACTIVE_ACTIVE"
+    assert link.called and content.called and out["links"][0]["type"] == "ACTIVE_ACTIVE"
 
 
 def test_link_name_cannot_escape_the_path():
