@@ -43,7 +43,7 @@ _IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 _URL_HOST = re.compile(r"(?<=://)([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)")
 _VERSION_KEY = re.compile(r"version", re.I)
 # Fields whose values are host or cluster names even without a URL around them.
-_HOST_KEY = re.compile(r"(cluster_?name|host_?names?|hostname|^host$|fqdn|system_?name|domain)$", re.I)
+_HOST_KEY = re.compile(r"(cluster_?name|host_?names?|hostname|host|fqdn|system_?name|domain)$", re.I)
 _FQDN = re.compile(r"^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$")
 
 

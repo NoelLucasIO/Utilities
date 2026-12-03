@@ -345,3 +345,10 @@ def test_redact_bare_hostnames_in_host_fields(admin_cluster):
     assert "example.org" not in flat and "hcp.example.com" not in flat and "192.0.2.5" not in flat
     assert out["nonMasterClusterName"].startswith("host-") and out["masterClusterName"] == "cluster-A"
     assert out["currentPerformanceLevel"] == "MEDIUM" and out["transportConfig"]["remotePort"] == "5748"
+
+
+def test_redact_local_remote_host_fields(admin_cluster):
+    """Live MAPI link detail uses connection.localHost / remoteHost."""
+    out = Redactor.for_cluster(admin_cluster, []).redact(
+        {"connection": {"localHost": "hcp.example.com", "remoteHost": "hcp02.lab.example.org", "remotePort": 5748}})
+    assert out["connection"]["remoteHost"].startswith("host-") and "example" not in json.dumps(out)
