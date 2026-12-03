@@ -29,3 +29,25 @@ def test_runtime_imports_are_pinned():
     missing = [m for m in third_party_imports()
                if DIST.get(m, m).lower() not in pinned and PROVIDED_BY.get(m) not in pinned]
     assert not missing, f"imported but not in requirements.txt: {missing}"
+
+
+def test_constraints_lock_everything_installed():
+    """constraints.txt pins the full installed set (direct + transitive) with ==, so a given tag
+    always builds the same image; it must agree with requirements.txt."""
+    cons = {}
+    for line in (ROOT / "constraints.txt").read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            name, sep, ver = line.partition("==")
+            assert sep, f"not pinned with ==: {line}"
+            cons[name.lower().replace("_", "-")] = ver
+    for line in (ROOT / "requirements.txt").read_text().splitlines():
+        if line.strip() and not line.startswith("#"):
+            name, _, ver = line.strip().partition("==")
+            assert cons.get(name.lower()) == ver, f"{name} differs between requirements and constraints"
+    assert {"httpx2", "starlette", "pydantic", "anyio"} <= set(cons)
+
+
+def test_base_image_pinned_by_digest():
+    text = (ROOT / "Containerfile").read_text()
+    assert re.search(r"ARG BASE=\S+@sha256:[0-9a-f]{64}", text) and "-c constraints.txt" in text

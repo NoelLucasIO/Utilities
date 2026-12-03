@@ -26,6 +26,10 @@ import httpx
 from .config import ClusterConfig
 
 RETRY_DELAYS = (1.0, 3.0)
+# 5xx and timeouts are retried only for reads: a timed-out PUT/POST/DELETE may have been applied,
+# and repeating it turns a success into a confusing 409/404. Connection failures (nothing was
+# sent) are retried for every method.
+SAFE_METHODS = frozenset({"GET", "HEAD"})
 _AUTH_WORDS = re.compile(r"authenticat|password|credential|log ?in\b|account (is )?(disabled|locked)", re.I)
 
 
@@ -147,8 +151,9 @@ class HcpClient:
             try:
                 resp = await self._http.request(method, url, params=params, json=json,
                                                 content=content, headers=hdrs)
-            except (httpx.TimeoutException, httpx.TransportError):
-                if attempt >= len(RETRY_DELAYS):
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                not_sent = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
+                if attempt >= len(RETRY_DELAYS) or not (not_sent or method.upper() in SAFE_METHODS):
                     raise
                 await self._sleep(RETRY_DELAYS[attempt])
                 attempt += 1
@@ -171,7 +176,7 @@ class HcpClient:
             if resp.status_code < 500:
                 self._verified = True
                 self._bare_403s = 0
-            if resp.status_code >= 500 and attempt < len(RETRY_DELAYS):
+            if resp.status_code >= 500 and attempt < len(RETRY_DELAYS) and method.upper() in SAFE_METHODS:
                 await self._sleep(RETRY_DELAYS[attempt])
                 attempt += 1
                 continue

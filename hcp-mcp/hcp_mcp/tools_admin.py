@@ -73,6 +73,10 @@ def register_admin_read_tools(mcp: MCPServer, rt: Runtime) -> None:
     async def node_health(cluster: str = "lab", redact: bool = False) -> dict:
         """Per-node statistics from MAPI /nodes/statistics (as HCP returns them)."""
         out = await rt.run("node_health", mapi.node_statistics(rt.client(cluster), rt.cluster(cluster)))
+        if not (out.get("nodes") or {}).get("node"):
+            out["note"] = ("HCP returned no node statistics. HCP 10.1's management API has no other node or "
+                           "storage health call (/nodes, /storage, /services are 404); check node status in the "
+                           "System Management Console (Hardware).")
         return _out(rt, cluster, out, "json", redact, [], [])
 
     @mcp.tool()

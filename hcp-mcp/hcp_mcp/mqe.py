@@ -6,6 +6,7 @@ rejects a leading wildcard; ingestTime is in epoch seconds.
 """
 from __future__ import annotations
 
+import fnmatch
 import re
 import time
 from datetime import datetime, timezone
@@ -16,7 +17,6 @@ from .client import HcpClient
 from .config import ClusterConfig
 
 TRANSACTIONS = ("create", "delete", "purge", "prune")  # HCP 10.1 rejects "disposition" (HTTP 400)
-RECENT_WRITE_WINDOW = 600
 # Matches every object. HCP 10.1 rejects "*" alone ("Leading wildcard is not allowed").
 MATCH_ALL = "+size:[0 TO *]"
 
@@ -83,10 +83,24 @@ async def _post(client: HcpClient, cluster: ClusterConfig, body: dict) -> dict:
     return resp.json()["queryResult"]
 
 
-def _recent_write(cluster: ClusterConfig) -> bool:
+_PATH_TERM = re.compile(r'objectPath:"((?:[^"\\]|\\.)*)"')
+_NS_TERM = re.compile(r'namespace:"([^".]+)\.')
+
+
+def _recent_write(cluster: ClusterConfig, query: str) -> bool:
+    """True if this process wrote, within the indexing window, an object the query could match."""
     now = time.time()
-    return any(k[0] == cluster.name and now - t < RECENT_WRITE_WINDOW
-               for k, t in rest.RECENT_WRITES.items())
+    patterns = [p.replace('\\"', '"') for p in _PATH_TERM.findall(query)]
+    namespaces = set(_NS_TERM.findall(query))
+    for (cl, ns, path), t in rest.RECENT_WRITES.items():
+        if cl != cluster.name or now - t >= rest.RECENT_WRITE_WINDOW:
+            continue
+        if namespaces and ns not in namespaces:
+            continue
+        if patterns and not all(fnmatch.fnmatchcase(path, p) for p in patterns):
+            continue
+        return True
+    return False
 
 
 async def object_query(client: HcpClient, cluster: ClusterConfig, *, query: str,
@@ -106,7 +120,7 @@ async def object_query(client: HcpClient, cluster: ClusterConfig, *, query: str,
     out = {"query": query, "results": result.get("resultSet", []),
            "total": int(status.get("totalResults", 0)), "status": status.get("code", ""),
            "offset": offset, "warnings": []}
-    if out["total"] == 0 and _recent_write(cluster):
+    if out["total"] == 0 and _recent_write(cluster, query):
         out["note"] = "indexing lag possible"
     return out
 

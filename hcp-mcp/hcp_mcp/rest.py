@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from datetime import datetime, timezone
 import xml.etree.ElementTree as ET
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote
@@ -12,6 +13,7 @@ from .config import ClusterConfig
 from . import names
 
 DEFAULT_MAX_BYTES = 256 * 1024
+RECENT_WRITE_WINDOW = 600  # seconds; MQE indexing usually catches up within minutes
 # (cluster, namespace, "/path") -> time written by this process; read by mqe for the lag note.
 RECENT_WRITES: Dict[Tuple[str, str, str], float] = {}
 
@@ -35,6 +37,13 @@ def _bool(v: Optional[str]) -> Optional[bool]:
 
 def _int(v: Optional[str]) -> Optional[int]:
     return int(v) if v not in (None, "") else None
+
+
+def _epoch_iso(v: Optional[str]) -> Optional[str]:
+    """HCP 10.1 sends X-HCP-IngestTime as epoch seconds (no ...TimeString on HEAD)."""
+    if v in (None, ""):
+        return None
+    return datetime.fromtimestamp(int(v), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 async def list_dir(client: HcpClient, cluster: ClusterConfig, namespace: str, path: str) -> List[dict]:
@@ -61,11 +70,15 @@ async def stat_object(client: HcpClient, cluster: ClusterConfig, namespace: str,
     return {
         "path": "/" + _clean(path), "type": h.get("X-HCP-Type"), "size": _int(h.get("X-HCP-Size")),
         "hash": h.get("X-HCP-Hash"), "version": h.get("X-HCP-VersionId"),
-        "ingest_time": h.get("X-HCP-IngestTimeString") or h.get("X-HCP-IngestTime"),
+        "ingest_time": h.get("X-HCP-IngestTimeString") or _epoch_iso(h.get("X-HCP-IngestTime")),
         "retention": h.get("X-HCP-RetentionString"), "hold": _bool(h.get("X-HCP-RetentionHold")),
         "shred": _bool(h.get("X-HCP-Shred")), "index": _bool(h.get("X-HCP-Index")),
-        "custom_metadata": _bool(h.get("X-HCP-CustomMetadata")), "annotations": annotations,
-        "content_type": h.get("Content-Type"),
+        # 10.1 sends X-HCP-Custom-Metadata; older docs show X-HCP-CustomMetadata.
+        "custom_metadata": _bool(h.get("X-HCP-Custom-Metadata") or h.get("X-HCP-CustomMetadata")),
+        "annotations": annotations, "content_type": h.get("Content-Type"),
+        "replicated": _bool(h.get("X-HCP-Replicated")), "owner": h.get("X-HCP-Owner") or None,
+        "label_hold": _bool(h.get("X-HCP-LabelRetentionHold")), "dpl": _int(h.get("X-HCP-DPL")),
+        "ingest_protocol": h.get("X-HCP-IngestProtocol") or None,
     }
 
 
@@ -75,18 +88,26 @@ async def get_object(client: HcpClient, cluster: ClusterConfig, namespace: str, 
                                 headers={"Range": f"bytes=0-{max_bytes - 1}"})
     data = resp.content[:max_bytes]
     size = _int(resp.headers.get("X-HCP-Size"))
+    truncated = size is not None and size > len(data)
     out = {"path": "/" + _clean(path), "size": size, "content_type": resp.headers.get("Content-Type"),
-           "preview_bytes": len(data), "truncated": size is not None and size > len(data),
+           "preview_bytes": len(data), "truncated": truncated,
            "sha256_of_preview": hashlib.sha256(data).hexdigest()}
-    try:
-        text = data.decode("utf-8")
-        if "\x00" in text:
-            raise UnicodeDecodeError("utf-8", data, 0, 1, "NUL")
+    text = _as_text(data, truncated)
+    out["binary"] = text is None
+    if text is not None:
         out["text"] = text
-        out["binary"] = False
-    except UnicodeDecodeError:
-        out["binary"] = True
     return out
+
+
+def _as_text(data: bytes, truncated: bool) -> Optional[str]:
+    """UTF-8 text, allowing a preview cut inside the last (up to 4-byte) character."""
+    for cut in range(0, 4 if truncated else 1):
+        try:
+            text = data[:len(data) - cut].decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        return None if "\x00" in text else text
+    return None
 
 
 CM = {"type": "custom-metadata"}
@@ -104,7 +125,10 @@ async def get_annotation(client: HcpClient, cluster: ClusterConfig, namespace: s
 
 
 def _record(cluster: ClusterConfig, namespace: str, path: str) -> None:
-    RECENT_WRITES[(cluster.name, namespace, "/" + _clean(path))] = time.time()
+    now = time.time()
+    for key in [k for k, t in RECENT_WRITES.items() if now - t >= RECENT_WRITE_WINDOW]:
+        del RECENT_WRITES[key]
+    RECENT_WRITES[(cluster.name, namespace, "/" + _clean(path))] = now
 
 
 async def put_object(client: HcpClient, cluster: ClusterConfig, namespace: str, path: str,

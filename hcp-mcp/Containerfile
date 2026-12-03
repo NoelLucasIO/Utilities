@@ -1,10 +1,11 @@
 # hcp-mcp MCP server. Build: podman build -t hcp-mcp . (from this directory)
-ARG BASE=registry.access.redhat.com/ubi10/python-312-minimal:latest
+# Pinned by digest (ubi10/python-312-minimal as of 2026-12-03); bump deliberately.
+ARG BASE=registry.access.redhat.com/ubi10/python-312-minimal@sha256:8029c17e3c39ab2ee2a4ac22538ea3f3dd361343ea279a8f39bb0637944955c1
 FROM ${BASE}
 
 WORKDIR /opt/hcp-mcp
-COPY --chmod=0644 requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+COPY --chmod=0644 requirements.txt constraints.txt ./
+RUN pip install --no-cache-dir -r requirements.txt -c constraints.txt
 COPY --chmod=0755 hcp_mcp/ ./hcp_mcp/
 
 USER 1001

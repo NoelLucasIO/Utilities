@@ -58,6 +58,10 @@ def metrics_text(rt: Runtime) -> str:
     lines += [f'hcp_mcp_calls_total{{tool="{t}",outcome="{o}"}} {n}' for (t, o), n in sorted(rt.calls.items())]
     lines.append("# TYPE hcp_mcp_call_seconds_sum counter")
     lines += [f'hcp_mcp_call_seconds_sum{{tool="{t}"}} {s:.3f}' for t, s in sorted(rt.seconds.items())]
+    counts: dict = {}
+    for (tool, _outcome), n in rt.calls.items():
+        counts[tool] = counts.get(tool, 0) + n
+    lines += [f'hcp_mcp_call_seconds_count{{tool="{t}"}} {n}' for t, n in sorted(counts.items())]
     lines.append("# TYPE hcp_mcp_auth_latched gauge")
     lines += [f'hcp_mcp_auth_latched{{cluster="{c}"}} {int(v)}' for c, v in sorted(rt.latched().items())]
     return "\n".join(lines) + "\n"

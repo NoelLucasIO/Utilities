@@ -107,13 +107,15 @@ def register_data_tools(mcp: MCPServer, rt: Runtime) -> None:
                                custom_metadata: Optional[str] = None,
                                custom_metadata_element: Optional[str] = None,
                                raw: Optional[str] = None, sort: Optional[str] = None,
+                               fields: Optional[List[str]] = None,
                                count: int = 100, offset: int = 0, cluster: str = "lab",
                                format: Fmt = "json", redact: bool = False) -> Any:
         """Search object metadata with the Metadata Query API (index-backed). All criteria are
         required matches. name: wildcard on the object name ('*.pdf'). path: folder prefix.
         Dates: ISO 8601. custom_metadata: words/phrase anywhere in custom metadata.
         custom_metadata_element: ELEMENT=VALUE, single-word values only. raw: extra MQE terms
-        (use + for required, no AND/OR). sort e.g. 'size+desc'. Page with offset."""
+        (use + for required, no AND/OR). sort e.g. 'size+desc'. fields: object properties to
+        return (e.g. ['objectPath','size']). Page with offset."""
         c = rt.cluster(cluster)
         ns_full = f"{namespace}.{c.tenant}" if namespace else None
         try:
@@ -124,7 +126,8 @@ def register_data_tools(mcp: MCPServer, rt: Runtime) -> None:
         except ValueError as exc:
             raise ToolError(str(exc)) from None
         res = await rt.run("mqe_object_query", mqe.object_query(
-            rt.client(cluster), c, query=query, sort=sort, count=max(0, min(count, 1000)), offset=offset))
+            rt.client(cluster), c, query=query, fields=fields, sort=sort, count=max(0, min(count, 1000)),
+            offset=max(0, offset)))
         res["warnings"] = warnings + res["warnings"]
         names = [namespace] if namespace else []
         if format != "json":

@@ -352,3 +352,113 @@ def test_redact_local_remote_host_fields(admin_cluster):
     out = Redactor.for_cluster(admin_cluster, []).redact(
         {"connection": {"localHost": "hcp.example.com", "remoteHost": "hcp02.lab.example.org", "remotePort": 5748}})
     assert out["connection"]["remoteHost"].startswith("host-") and "example" not in json.dumps(out)
+
+
+# --- HEAD headers as HCP 10.1.1.14 actually sends them (captured live 2026-12-03, sanitized) ----
+LIVE_HEAD = {
+    "Content-Length": "2097152", "Content-Type": "application/pdf", "X-HCP-ACL": "false",
+    "X-HCP-Custom-Metadata": "true", "X-HCP-CustomMetadataAnnotations": "default;64", "X-HCP-DPL": "1",
+    "X-HCP-Hash": "SHA-256 2274B2CB", "X-HCP-Index": "true", "X-HCP-IngestProtocol": "HTTP",
+    "X-HCP-IngestTime": "1796248581", "X-HCP-LabelRetentionHold": "false", "X-HCP-Owner": "user-a",
+    "X-HCP-Replicated": "true", "X-HCP-Retention": "0", "X-HCP-RetentionHold": "false",
+    "X-HCP-RetentionString": "Deletion Allowed", "X-HCP-Shred": "false", "X-HCP-Size": "2097152",
+    "X-HCP-SoftwareVersion": "10.1.1.14", "X-HCP-Type": "object", "X-HCP-VersionId": "114959909245121",
+}
+
+
+@respx.mock
+async def test_stat_object_live_header_shape(cluster):
+    respx.head(f"{NS}/docs/q3.pdf").mock(return_value=httpx.Response(200, headers=LIVE_HEAD))
+    out = await rest.stat_object(HcpClient(cluster, sleep=no_sleep), cluster, "dev", "docs/q3.pdf")
+    assert out["custom_metadata"] is True
+    assert out["ingest_time"] == "2026-12-02T21:56:21Z"
+    assert out["replicated"] is True and out["owner"] == "user-a" and out["label_hold"] is False
+    assert out["ingest_protocol"] == "HTTP" and out["dpl"] == 1
+
+
+@respx.mock
+async def test_node_health_empty_list_explains(admin_cluster):
+    respx.get(f"{BASE}/nodes/statistics").mock(return_value=httpx.Response(200, json={"requestTime": 1, "nodes": {"node": []}}))
+    mcp, _ = server_for(admin_cluster, "admin")
+    out = json.loads((await mcp.call_tool("node_health", {})).content[0].text)
+    assert out["nodes"] == {"node": []} and "System Management Console" in out["note"]
+
+
+# --- retries only where repeating can't change the outcome -----------------------------------
+@pytest.mark.parametrize("method", ["PUT", "POST", "DELETE"])
+async def test_mutation_not_retried_on_5xx_or_timeout(cluster, method):
+    for failure in (httpx.Response(503), httpx.ReadTimeout("t")):
+        calls = []
+
+        def handler(request, failure=failure):
+            calls.append(request)
+            if isinstance(failure, Exception):
+                raise failure
+            return failure
+        c = HcpClient(cluster, sleep=no_sleep, transport=httpx.MockTransport(handler))
+        with pytest.raises(Exception):
+            await c.request(method, f"{NS}/a")
+        assert len(calls) == 1, (method, failure)
+
+
+async def test_mutation_retried_on_connect_error(cluster):
+    seq = iter([httpx.ConnectError("refused"), httpx.Response(201)])
+
+    def handler(request):
+        r = next(seq)
+        if isinstance(r, Exception):
+            raise r
+        return r
+    c = HcpClient(cluster, sleep=no_sleep, transport=httpx.MockTransport(handler))
+    assert (await c.request("PUT", f"{NS}/a", content=b"x")).status_code == 201
+
+
+# --- indexing-lag note only for paths the query could match; writes list is pruned -------------
+@respx.mock
+async def test_lag_note_only_for_matching_paths(cluster):
+    import time
+    from hcp_mcp import mqe
+    respx.post("https://t1.hcp.example.com/query").mock(return_value=httpx.Response(200, json={
+        "queryResult": {"resultSet": [], "status": {"code": "COMPLETE", "totalResults": 0}}}))
+    rest.RECENT_WRITES.clear()
+    rest.RECENT_WRITES[("lab", "dev", "/smoke/a.txt")] = time.time()
+    rest.RECENT_WRITES[("lab", "dev", "/old.txt")] = time.time() - 3600
+    c = HcpClient(cluster, sleep=no_sleep)
+    other = await mqe.object_query(c, cluster, query='+namespace:"dev.t1" +objectPath:"/other/*"')
+    smoke = await mqe.object_query(c, cluster, query='+namespace:"dev.t1" +objectPath:"/smoke/*"')
+    assert "note" not in other and smoke["note"] == "indexing lag possible"
+    rest._record(cluster, "dev", "x")
+    assert ("lab", "dev", "/old.txt") not in rest.RECENT_WRITES
+    rest.RECENT_WRITES.clear()
+
+
+# --- MQE tool: fields exposed, offset bounded --------------------------------------------------
+@respx.mock
+async def test_mqe_fields_and_offset(cluster):
+    route = respx.post("https://t1.hcp.example.com/query").mock(return_value=httpx.Response(200, json={
+        "queryResult": {"resultSet": [], "status": {"code": "COMPLETE", "totalResults": 0}}}))
+    mcp, _ = server_for(cluster, "data")
+    await mcp.call_tool("mqe_object_query", {"namespace": "dev", "fields": ["objectPath", "size"], "offset": -5})
+    body = json.loads(route.calls[0].request.content)["object"]
+    assert body["objectProperties"] == "objectPath,size" and body["offset"] == 0
+
+
+# --- preview cut inside a multi-byte character is still text ---------------------------------
+@respx.mock
+async def test_get_object_utf8_cut_is_text(cluster):
+    data = ("é" * 10).encode("utf-8")          # 20 bytes; a 5-byte cap splits a character
+    respx.get(f"{NS}/u.txt").mock(return_value=httpx.Response(
+        206, content=data[:5], headers={"Content-Type": "text/plain", "X-HCP-Size": "20"}))
+    out = await rest.get_object(HcpClient(cluster, sleep=no_sleep), cluster, "dev", "u.txt", max_bytes=5)
+    assert out["binary"] is False and out["text"] == "éé" and out["truncated"] is True
+
+
+# --- metrics: call count alongside the seconds sum ---------------------------------------------
+def test_metrics_has_call_seconds_count(cluster):
+    from hcp_mcp.server import metrics_text
+    s = Settings(profile="data", token="t", bind="127.0.0.1", port=1, allowed_hosts=(), clusters={"lab": cluster})
+    rt = Runtime(s, sleep=no_sleep)
+    rt.calls[("ping", "ok")] += 2
+    rt.seconds["ping"] += 0.5
+    text = metrics_text(rt)
+    assert 'hcp_mcp_call_seconds_count{tool="ping"} 2' in text

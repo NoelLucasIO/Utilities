@@ -85,7 +85,10 @@ My lab deployment (Ansible/AAP, rootless Quadlets behind Nginx Proxy Manager) is
   `disposition` transaction type is rejected.
 - MAPI: a wrong password comes back as a bare HTTP 403 with no `X-HCP-*` headers, so the server
   treats any 403 without an error message as a failed login. There is no cluster-capacity call
-  (`/storage`, `/system` and `/nodes` are 404), so `cluster_info` sums the tenants.
+  (`/storage`, `/system` and `/nodes` are 404), so `cluster_info` sums the tenants, and
+  `/nodes/statistics` returns an empty node list (`node_health` says so; use the SMC for node health).
+- Object HEAD: `X-HCP-Custom-Metadata` (hyphenated) and an epoch `X-HCP-IngestTime`; `stat_object`
+  reports the time in ISO 8601 UTC.
 
 ## Tested against
 
@@ -107,5 +110,10 @@ private CA needs `HCP_CA_FILE`. HCP 10.1 can't use an EC certificate for itself 
 pip install -r requirements-dev.txt
 pytest
 ```
+
+The image is reproducible: the base image is pinned by digest in the `Containerfile`, and
+`constraints.txt` locks every installed package (direct and transitive). After changing
+`requirements.txt`, build once, run `pip freeze` inside the image, and refresh `constraints.txt`;
+bump the base digest deliberately (and the same pin in the lab deployment).
 
 Design and implementation plan: [docs/](docs/).
