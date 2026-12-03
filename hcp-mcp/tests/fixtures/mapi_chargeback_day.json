@@ -1,0 +1,6 @@
+{"chargebackData":[
+{"systemName":"hcp.example.com","tenantName":"t1","namespaceName":"dev","startTime":"2026-12-02T15:57:51-0500","endTime":"2026-12-02T23:59:59-0500","valid":true,"deleted":"false","bytesIn":18332851,"bytesOut":0,"ingestedVolume":18332651,"storageCapacityUsed":18354176,"reads":0,"writes":11,"deletes":2,"objectCount":7},
+{"systemName":"hcp.example.com","tenantName":"t1","namespaceName":"dev","startTime":"2026-12-03T00:00:00-0500","endTime":"2026-12-03T23:59:59-0500","valid":true,"deleted":"false","bytesIn":1048576,"bytesOut":0,"ingestedVolume":19381227,"storageCapacityUsed":19402752,"reads":0,"writes":1,"deletes":0,"objectCount":8},
+{"systemName":"hcp.example.com","tenantName":"t1","namespaceName":"dev","startTime":"2026-12-04T00:00:00-0500","endTime":"2026-12-04T10:19:53-0500","valid":false,"deleted":"false","bytesIn":0,"bytesOut":0,"ingestedVolume":19381227,"storageCapacityUsed":20451328,"reads":0,"writes":0,"deletes":0,"objectCount":9},
+{"systemName":"hcp.example.com","tenantName":"t1","startTime":"2026-12-02T15:52:41-0500","endTime":"2026-12-02T23:59:59-0500","valid":true,"deleted":"false","bytesIn":18332851,"storageCapacityUsed":18354176,"objectCount":7}
+]}

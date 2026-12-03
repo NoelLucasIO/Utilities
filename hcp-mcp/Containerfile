@@ -1,0 +1,13 @@
+# hcp-mcp MCP server. Build: podman build -t hcp-mcp . (from this directory)
+ARG BASE=registry.access.redhat.com/ubi10/python-312-minimal:latest
+FROM ${BASE}
+
+WORKDIR /opt/hcp-mcp
+COPY --chmod=0644 requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+COPY --chmod=0755 hcp_mcp/ ./hcp_mcp/
+
+USER 1001
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+EXPOSE 8711 8712
+ENTRYPOINT ["python3", "-m", "hcp_mcp"]

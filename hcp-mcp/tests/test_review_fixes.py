@@ -1,0 +1,201 @@
+"""Regression tests for the final-review findings (C1-C3, I1-I7)."""
+import asyncio
+import hashlib
+import json
+import logging
+
+import httpx
+import pytest
+import respx
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+
+from hcp_mcp import mapi, rest
+from hcp_mcp.client import AuthLatched, HcpClient, is_auth_failure
+from hcp_mcp.config import ClusterConfig, Settings, parse_env_file
+from hcp_mcp.output import Redactor
+from hcp_mcp.runtime import Runtime
+from hcp_mcp.server import build_app, configure_logging, metrics_token
+from hcp_mcp.tools_admin import register_admin_tools
+from hcp_mcp.tools_data import register_data_tools
+from tests.conftest import no_sleep
+
+BASE = "https://admin.hcp.example.com:9090/mapi"
+NS = "https://dev.t1.hcp.example.com/rest"
+
+
+def server_for(cluster, profile, **kw):
+    s = Settings(profile=profile, token="t", bind="127.0.0.1", port=1, allowed_hosts=(),
+                 clusters={"lab": cluster})
+    mcp = MCPServer("x")
+    rt = Runtime(s, sleep=no_sleep, **kw)
+    (register_data_tools if profile == "data" else register_admin_tools)(mcp, rt)
+    return mcp, rt
+
+
+# --- C1: no request URLs (or the passwords in them) in the logs -------------------------
+@respx.mock
+async def test_create_tenant_password_not_logged(admin_cluster, monkeypatch, caplog):
+    configure_logging("INFO")
+    monkeypatch.setenv("HCP_MCP_TENANT_PW_ACME", "S3cr3t#pw")
+    respx.put(f"{BASE}/tenants").mock(return_value=httpx.Response(200))
+    mcp, _ = server_for(admin_cluster, "admin")
+    with caplog.at_level(logging.DEBUG if False else logging.INFO):
+        await mcp.call_tool("create_tenant", {"name": "acme", "hard_quota_gb": 1, "admin_user": "a",
+                                              "admin_password_ref": "HCP_MCP_TENANT_PW_ACME", "confirm": True})
+    assert "S3cr3t" not in caplog.text and "hcp.example.com" not in caplog.text
+    assert logging.getLogger("httpx").getEffectiveLevel() >= logging.WARNING
+
+
+# --- C2: names can't steer the HCP token to another host -------------------------------
+@pytest.mark.parametrize("bad", ["attacker.example.net/x#", "a.b", "../x", "", "x?y", "a b"])
+def test_namespace_injection_rejected(cluster, bad):
+    with pytest.raises(ValueError):
+        rest.object_url(cluster, bad, "a.txt")
+
+
+def test_mapi_path_parts_validated():
+    with pytest.raises(ValueError):
+        mapi.tenant_path("../tenants", "x/y")
+
+
+@respx.mock
+async def test_get_object_bad_namespace_sends_nothing(cluster):
+    route = respx.route().mock(return_value=httpx.Response(200))
+    mcp, _ = server_for(cluster, "data")
+    with pytest.raises(ToolError):
+        await mcp.call_tool("get_object", {"namespace": "attacker.example.net/x#", "path": "a"})
+    assert not route.called
+
+
+# --- C3: concurrent calls spend at most one failed login -------------------------------
+async def test_concurrent_auth_failure_single_request(cluster):
+    calls = 0
+
+    async def slow_401(request):
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.05)
+        return httpx.Response(401)
+
+    c = HcpClient(cluster, sleep=no_sleep, transport=httpx.MockTransport(slow_401))
+    results = await asyncio.gather(*(c.request("GET", f"{NS}/") for _ in range(5)), return_exceptions=True)
+    assert calls == 1 and all(isinstance(r, AuthLatched) for r in results)
+
+
+async def test_concurrency_allowed_after_success(cluster):
+    inflight = peak = 0
+
+    async def ok(request):
+        nonlocal inflight, peak
+        inflight += 1
+        peak = max(peak, inflight)
+        await asyncio.sleep(0.02)
+        inflight -= 1
+        return httpx.Response(200)
+
+    c = HcpClient(cluster, sleep=no_sleep, transport=httpx.MockTransport(ok))
+    await c.request("GET", f"{NS}/")
+    await asyncio.gather(*(c.request("GET", f"{NS}/") for _ in range(4)))
+    assert peak > 1
+
+
+# --- I1a: the latch survives a restart unless the credential changed ----------------------
+async def test_latch_persists_across_restart(cluster, tmp_path):
+    c1 = HcpClient(cluster, sleep=no_sleep, state_dir=str(tmp_path),
+                   transport=httpx.MockTransport(lambda r: httpx.Response(401)))
+    with pytest.raises(AuthLatched):
+        await c1.request("GET", f"{NS}/")
+    sent = []
+    c2 = HcpClient(cluster, sleep=no_sleep, state_dir=str(tmp_path),
+                   transport=httpx.MockTransport(lambda r: sent.append(r) or httpx.Response(200)))
+    assert c2.latched
+    with pytest.raises(AuthLatched):
+        await c2.request("GET", f"{NS}/")
+    assert not sent
+    changed = ClusterConfig(**{**cluster.__dict__, "password": "new-password"})
+    assert not HcpClient(changed, sleep=no_sleep, state_dir=str(tmp_path)).latched
+    c2.reset_latch()
+    assert not HcpClient(cluster, sleep=no_sleep, state_dir=str(tmp_path)).latched
+
+
+# --- I1b: /metrics has its own derived token ---------------------------------------------
+async def test_metrics_token_separate(tmp_path):
+    f = tmp_path / "e"
+    f.write_text("HCP_DOMAIN=d\nHCP_USER=u\nHCP_PASSWORD=p\nHCP_HASH=sha256\n")
+    app = build_app({"HCP_MCP_PROFILE": "admin", "HCP_MCP_TOKEN": "tok", "HCP_MCP_LAB_ENV": str(f)})
+    mt = metrics_token("tok")
+    assert mt == hashlib.sha256(b"tok:metrics").hexdigest()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as c:
+        assert (await c.get("/metrics", headers={"Authorization": "Bearer tok"})).status_code == 401
+        assert (await c.get("/metrics", headers={"Authorization": f"Bearer {mt}"})).status_code == 200
+        assert (await c.post("/mcp", json={}, headers={"Authorization": f"Bearer {mt}"})).status_code == 401
+
+
+# --- I2: permission 403s don't latch ---------------------------------------------------
+@pytest.mark.parametrize("msg,auth", [
+    ("User is not authorized to perform this operation", False),
+    ("Search is disabled for this namespace", False),
+    ("Namespace is locked by retention", False),
+    ("Authentication failed", True),
+    ("Invalid password", True),
+    ("User account is disabled", True),
+])
+def test_403_classifier(msg, auth):
+    assert is_auth_failure(httpx.Response(403, headers={"X-HCP-ErrorMessage": msg})) is auth
+
+
+# --- I3: quoted values keep spaces and '#' ---------------------------------------------
+def test_quoted_value_with_space_hash(tmp_path):
+    f = tmp_path / "e"
+    f.write_text('A="abc #1"\nB=\'a b\'   # comment\nC="x"y\n')
+    env = parse_env_file(str(f))
+    assert env["A"] == "abc #1" and env["B"] == "a b" and env["C"] == '"x"y'
+
+
+# --- I4: namespace growth from a tenant-level chargeback (real HCP 10.1 shape) ------------
+def test_capacity_namespace_growth_from_tenant_chargeback():
+    from datetime import datetime, timezone
+    from pathlib import Path
+    from hcp_mcp.capacity import build_report
+    rows = json.loads((Path(__file__).parent / "fixtures" / "mapi_chargeback_day.json").read_text())["chargebackData"]
+    out = build_report([{"scope": "t1/dev", "used_bytes": 20 * 1024**2, "hard_quota_bytes": 50 * 1024**3,
+                         "soft_quota_pct": 85}], rows, datetime(2026, 12, 5, tzinfo=timezone.utc))
+    assert out[0]["growth_bytes_per_day"] and out[0]["growth_bytes_per_day"] > 0
+
+
+# --- I5: create_tenant only reads HCP_MCP_TENANT_PW_* variables ---------------------------
+async def test_create_tenant_password_ref_restricted(admin_cluster):
+    mcp, _ = server_for(admin_cluster, "admin")
+    with pytest.raises(ToolError, match="HCP_MCP_TENANT_PW_"):
+        await mcp.call_tool("create_tenant", {"name": "acme", "hard_quota_gb": 1, "admin_user": "a",
+                                              "admin_password_ref": "HCP_MCP_TOKEN"})
+
+
+# --- I6: list_objects is bounded --------------------------------------------------------
+@respx.mock
+async def test_list_objects_limit_offset(cluster):
+    entries = "".join(f'<entry urlName="f{i}" utf8Name="f{i}" type="object" size="1"/>' for i in range(5))
+    respx.get(f"{NS}/").mock(return_value=httpx.Response(200, text=f"<directory>{entries}</directory>"))
+    mcp, _ = server_for(cluster, "data")
+    out = json.loads((await mcp.call_tool("list_objects", {"namespace": "dev", "limit": 2, "offset": 2})).content[0].text)
+    assert [e["name"] for e in out["entries"]] == ["f2", "f3"]
+    assert out["total"] == 5 and out["truncated"] is True and out["next_offset"] == 4
+
+
+# --- I7: redaction --------------------------------------------------------------------
+def test_redact_keeps_keys_and_versions_and_maps_foreign_hosts(cluster):
+    r = Redactor.for_cluster(cluster, ["name"])
+    out = r.redact({"name": "name", "version": "10.1.1.14", "softwareVersion": "10.1.1.14",
+                    "remote": "https://hcp02.other.org:9090/mapi", "ip": "203.0.113.9"})
+    assert set(out) == {"name", "version", "softwareVersion", "remote", "ip"}
+    assert out["name"] == "namespace-1" and out["version"] == "10.1.1.14" and out["softwareVersion"] == "10.1.1.14"
+    assert "other.org" not in out["remote"] and "host-1" in out["remote"]
+    assert out["ip"] == "10.0.0.1"
+
+
+async def test_node_and_replication_tools_take_redact(admin_cluster):
+    mcp, _ = server_for(admin_cluster, "admin")
+    tools = {t.name: t for t in await mcp.list_tools()}
+    for name in ("node_health", "replication_status"):
+        assert "redact" in json.dumps(tools[name].input_schema)
