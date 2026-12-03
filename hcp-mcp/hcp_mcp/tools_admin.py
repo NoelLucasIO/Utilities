@@ -36,7 +36,7 @@ def _out(rt: Runtime, cluster: str, data: Any, fmt: Fmt, redact: bool, tenants: 
 def register_admin_read_tools(mcp: MCPServer, rt: Runtime) -> None:
 
     @mcp.tool()
-    async def ping(cluster: str = "lab") -> dict:
+    async def ping(cluster: Optional[str] = None) -> dict:
         """One authenticated MAPI request (list tenants) to check reachability and the login. If it
         fails, all further calls stop until the credential is fixed."""
         c = rt.cluster(cluster)
@@ -44,33 +44,33 @@ def register_admin_read_tools(mcp: MCPServer, rt: Runtime) -> None:
         return {"ok": True, "cluster": c.name, "tenants": len(names)}
 
     @mcp.tool()
-    async def list_tenants(cluster: str = "lab", redact: bool = False) -> List[str]:
+    async def list_tenants(cluster: Optional[str] = None, redact: bool = False) -> List[str]:
         """Tenant names (the default tenant is not included by HCP)."""
         names = await rt.run("list_tenants", mapi.list_tenants(rt.client(cluster), rt.cluster(cluster)))
         return _out(rt, cluster, names, "json", redact, names, [])
 
     @mcp.tool()
-    async def get_tenant(tenant: str, cluster: str = "lab", redact: bool = False) -> dict:
+    async def get_tenant(tenant: str, cluster: Optional[str] = None, redact: bool = False) -> dict:
         """Tenant settings plus usage: hard quota, soft quota %, used bytes, objects."""
         out = await rt.run("get_tenant", mapi.get_tenant(rt.client(cluster), rt.cluster(cluster), tenant))
         return _out(rt, cluster, out, "json", redact, [tenant], [])
 
     @mcp.tool()
-    async def list_namespaces(tenant: str, cluster: str = "lab", redact: bool = False) -> List[str]:
+    async def list_namespaces(tenant: str, cluster: Optional[str] = None, redact: bool = False) -> List[str]:
         """Namespace names in a tenant (needs the tenant to allow system-level administration)."""
         names = await rt.run("list_namespaces", mapi.list_namespace_names(rt.client(cluster),
                                                                            rt.cluster(cluster), tenant))
         return _out(rt, cluster, names, "json", redact, [tenant], names)
 
     @mcp.tool()
-    async def get_namespace(tenant: str, namespace: str, cluster: str = "lab", redact: bool = False) -> dict:
+    async def get_namespace(tenant: str, namespace: str, cluster: Optional[str] = None, redact: bool = False) -> dict:
         """Namespace settings plus usage: quota, used bytes, objects, search/indexing, retention."""
         out = await rt.run("get_namespace", mapi.get_namespace(rt.client(cluster), rt.cluster(cluster),
                                                                tenant, namespace))
         return _out(rt, cluster, out, "json", redact, [tenant], [namespace])
 
     @mcp.tool()
-    async def node_health(cluster: str = "lab", redact: bool = False) -> dict:
+    async def node_health(cluster: Optional[str] = None, redact: bool = False) -> dict:
         """Per-node statistics from MAPI /nodes/statistics (as HCP returns them)."""
         out = await rt.run("node_health", mapi.node_statistics(rt.client(cluster), rt.cluster(cluster)))
         if not (out.get("nodes") or {}).get("node"):
@@ -80,13 +80,13 @@ def register_admin_read_tools(mcp: MCPServer, rt: Runtime) -> None:
         return _out(rt, cluster, out, "json", redact, [], [])
 
     @mcp.tool()
-    async def replication_status(cluster: str = "lab", redact: bool = False) -> dict:
+    async def replication_status(cluster: Optional[str] = None, redact: bool = False) -> dict:
         """Replication service settings and links (read-only)."""
         out = await rt.run("replication_status", mapi.replication(rt.client(cluster), rt.cluster(cluster)))
         return _out(rt, cluster, out, "json", redact, [], [])
 
     @mcp.tool()
-    async def cluster_info(cluster: str = "lab", redact: bool = False) -> dict:
+    async def cluster_info(cluster: Optional[str] = None, redact: bool = False) -> dict:
         """Summary: tenants with quotas and usage, total allocated quota and used bytes, node
         statistics and replication settings. (HCP 10.1 MAPI has no single cluster-capacity call.)"""
         c, cl = rt.cluster(cluster), rt.client(cluster)
@@ -109,7 +109,7 @@ def register_admin_read_tools(mcp: MCPServer, rt: Runtime) -> None:
     @mcp.tool()
     async def chargeback_report(tenant: str, namespace: Optional[str] = None, start: Optional[str] = None,
                                 end: Optional[str] = None, granularity: Literal["hour", "day", "total"] = "total",
-                                cluster: str = "lab", format: Fmt = "json", redact: bool = False) -> Any:
+                                cluster: Optional[str] = None, format: Fmt = "json", redact: bool = False) -> Any:
         """Raw MAPI chargeback rows (bytes in/out, ingested volume, capacity used, reads/writes/
         deletes, object count) for a tenant or one of its namespaces. Times: ISO 8601 with offset,
         e.g. 2026-12-01T00:00:00-0500."""
@@ -121,7 +121,7 @@ def register_admin_read_tools(mcp: MCPServer, rt: Runtime) -> None:
 
     @mcp.tool()
     async def capacity_report(tenant: Optional[str] = None, period_days: int = 30, top: Optional[int] = None,
-                              cluster: str = "lab", format: Fmt = "json", redact: bool = False) -> Any:
+                              cluster: Optional[str] = None, format: Fmt = "json", redact: bool = False) -> Any:
         """Usage against quota for every tenant and namespace (or one tenant): % used, growth per
         day from daily chargeback over period_days, and straight-line days until the soft and hard
         quota. Sorted by % used. Use format=markdown and redact=true for publishable tables."""
@@ -190,7 +190,7 @@ def register_admin_write_tools(mcp: MCPServer, rt: Runtime) -> None:
     async def create_tenant(name: str, hard_quota_gb: float, admin_user: str, admin_password_ref: str,
                             soft_quota_pct: int = 85, namespace_quota: Optional[int] = None,
                             search_enabled: bool = True, versioning_enabled: bool = True,
-                            description: str = "", confirm: bool = False, cluster: str = "lab") -> dict:
+                            description: str = "", confirm: bool = False, cluster: Optional[str] = None) -> dict:
         """Create a tenant with an initial local administrator. The password is never a tool
         argument: admin_password_ref names a server environment variable starting with
         HCP_MCP_TENANT_PW_ (e.g. a Podman secret) that holds it; the admin must change it at first
@@ -219,7 +219,7 @@ def register_admin_write_tools(mcp: MCPServer, rt: Runtime) -> None:
     async def create_namespace(tenant: str, name: str, hard_quota_gb: float, soft_quota_pct: int = 85,
                                search_enabled: bool = True, indexing_enabled: bool = True,
                                custom_metadata_indexing: bool = False, description: str = "",
-                               confirm: bool = False, cluster: str = "lab") -> dict:
+                               confirm: bool = False, cluster: Optional[str] = None) -> dict:
         """Create a namespace in a tenant that allows system-level administration. Versioning and
         retention mode are not set here yet (set them in the console). Without confirm=true,
         returns a dry run."""
@@ -237,7 +237,7 @@ def register_admin_write_tools(mcp: MCPServer, rt: Runtime) -> None:
     @mcp.tool()
     async def update_quota(tenant: str, namespace: Optional[str] = None, hard_quota_gb: Optional[float] = None,
                            soft_quota_pct: Optional[int] = None, confirm: bool = False,
-                           cluster: str = "lab") -> dict:
+                           cluster: Optional[str] = None) -> dict:
         """Change the hard quota (GB) and/or soft quota (% of hard, 10-95) of a tenant or one of its
         namespaces. Without confirm=true, returns a dry run."""
         body: dict = {}
@@ -254,7 +254,7 @@ def register_admin_write_tools(mcp: MCPServer, rt: Runtime) -> None:
         return {"updated": f"{tenant}/{namespace}" if namespace else tenant, **body}
 
     @mcp.tool()
-    async def reset_auth_latch(confirm: bool = False, cluster: str = "lab") -> dict:
+    async def reset_auth_latch(confirm: bool = False, cluster: Optional[str] = None) -> dict:
         """Allow requests to HCP again after an authentication failure stopped them. Only do this
         after the operator has fixed the credential: each failed login counts toward HCP's
         lockout. Without confirm=true, reports the current state."""

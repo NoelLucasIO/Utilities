@@ -27,7 +27,7 @@ def _shape(rt: Runtime, cluster_name: Optional[str], rows: List[dict], fmt: Fmt,
 def register_data_tools(mcp: MCPServer, rt: Runtime) -> None:
 
     @mcp.tool()
-    async def ping(cluster: str = "lab") -> dict:
+    async def ping(cluster: Optional[str] = None) -> dict:
         """One authenticated request (a count-only metadata query) to check reachability and the
         login. If it fails, all further calls stop until the credential is fixed."""
         c, cl = rt.cluster(cluster), rt.client(cluster)
@@ -35,7 +35,7 @@ def register_data_tools(mcp: MCPServer, rt: Runtime) -> None:
         return {"ok": True, "cluster": c.name, "tenant": c.tenant, "objects_visible": res["total"]}
 
     @mcp.tool()
-    async def list_namespaces(cluster: str = "lab", format: Fmt = "json", redact: bool = False) -> Any:
+    async def list_namespaces(cluster: Optional[str] = None, format: Fmt = "json", redact: bool = False) -> Any:
         """Namespaces this account can access, with versioning/search/retention settings."""
         c = rt.cluster(cluster)
 
@@ -53,7 +53,7 @@ def register_data_tools(mcp: MCPServer, rt: Runtime) -> None:
 
     @mcp.tool()
     async def list_objects(namespace: str, path: str = "/", limit: int = 500, offset: int = 0,
-                           cluster: str = "lab", format: Fmt = "json", redact: bool = False) -> Any:
+                           cluster: Optional[str] = None, format: Fmt = "json", redact: bool = False) -> Any:
         """Directory listing of a namespace path: objects and subdirectories, `limit` entries
         (max 2000) from `offset`. Page with the returned next_offset."""
         c = rt.cluster(cluster)
@@ -69,7 +69,7 @@ def register_data_tools(mcp: MCPServer, rt: Runtime) -> None:
         return Redactor.for_cluster(c, [namespace]).redact(out) if redact else out
 
     @mcp.tool()
-    async def stat_object(namespace: str, path: str, cluster: str = "lab", redact: bool = False) -> dict:
+    async def stat_object(namespace: str, path: str, cluster: Optional[str] = None, redact: bool = False) -> dict:
         """System metadata of one object: size, hash, version, ingest time, retention, hold,
         shred, index, custom metadata annotations."""
         c = rt.cluster(cluster)
@@ -78,7 +78,7 @@ def register_data_tools(mcp: MCPServer, rt: Runtime) -> None:
 
     @mcp.tool()
     async def get_object(namespace: str, path: str, max_bytes: int = rest.DEFAULT_MAX_BYTES,
-                         cluster: str = "lab") -> dict:
+                         cluster: Optional[str] = None) -> dict:
         """Preview an object's content (first max_bytes, default 256 KiB). Text is returned as
         text; binary content returns size and a hash of the preview only."""
         c = rt.cluster(cluster)
@@ -86,14 +86,14 @@ def register_data_tools(mcp: MCPServer, rt: Runtime) -> None:
                                                           max(1, min(max_bytes, 4 * rest.DEFAULT_MAX_BYTES))))
 
     @mcp.tool()
-    async def list_annotations(namespace: str, path: str, cluster: str = "lab") -> List[dict]:
+    async def list_annotations(namespace: str, path: str, cluster: Optional[str] = None) -> List[dict]:
         """Custom metadata annotations on an object (name and size)."""
         c = rt.cluster(cluster)
         return await rt.run("list_annotations", rest.list_annotations(rt.client(cluster), c, namespace, path))
 
     @mcp.tool()
     async def get_annotation(namespace: str, path: str, annotation: str = "default",
-                             cluster: str = "lab") -> dict:
+                             cluster: Optional[str] = None) -> dict:
         """Content of one custom metadata annotation."""
         c = rt.cluster(cluster)
         return await rt.run("get_annotation", rest.get_annotation(rt.client(cluster), c, namespace,
@@ -108,7 +108,7 @@ def register_data_tools(mcp: MCPServer, rt: Runtime) -> None:
                                custom_metadata_element: Optional[str] = None,
                                raw: Optional[str] = None, sort: Optional[str] = None,
                                fields: Optional[List[str]] = None,
-                               count: int = 100, offset: int = 0, cluster: str = "lab",
+                               count: int = 100, offset: int = 0, cluster: Optional[str] = None,
                                format: Fmt = "json", redact: bool = False) -> Any:
         """Search object metadata with the Metadata Query API (index-backed). All criteria are
         required matches. name: wildcard on the object name ('*.pdf'). path: folder prefix.
@@ -140,7 +140,7 @@ def register_data_tools(mcp: MCPServer, rt: Runtime) -> None:
     async def mqe_operation_query(namespaces: Optional[List[str]] = None, start: Optional[str] = None,
                                   end: Optional[str] = None, transactions: Optional[List[str]] = None,
                                   count: int = 100, last_result: Optional[dict] = None,
-                                  cluster: str = "lab") -> dict:
+                                  cluster: Optional[str] = None) -> dict:
         """History of create/delete/purge/prune operations (does not need the index). Page by
         passing the returned next_last_result as last_result."""
         c = rt.cluster(cluster)
@@ -150,7 +150,7 @@ def register_data_tools(mcp: MCPServer, rt: Runtime) -> None:
 
     @mcp.tool()
     async def put_object(namespace: str, path: str, content: str, confirm: bool = False,
-                         cluster: str = "lab") -> dict:
+                         cluster: Optional[str] = None) -> dict:
         """Write a text object into an allowlisted namespace. Without confirm=true, returns a
         dry run of exactly what would be sent."""
         c = rt.cluster(cluster)
@@ -164,7 +164,7 @@ def register_data_tools(mcp: MCPServer, rt: Runtime) -> None:
 
     @mcp.tool()
     async def put_annotation(namespace: str, path: str, annotation: str, content: str,
-                             confirm: bool = False, cluster: str = "lab") -> dict:
+                             confirm: bool = False, cluster: Optional[str] = None) -> dict:
         """Write a custom metadata annotation (XML) on an object in an allowlisted namespace.
         Without confirm=true, returns a dry run."""
         c = rt.cluster(cluster)
@@ -178,7 +178,7 @@ def register_data_tools(mcp: MCPServer, rt: Runtime) -> None:
 
     @mcp.tool()
     async def delete_object(namespace: str, path: str, confirm: bool = False,
-                            cluster: str = "lab") -> dict:
+                            cluster: Optional[str] = None) -> dict:
         """Delete an object in an allowlisted namespace (with versioning on, HCP keeps prior
         versions). Without confirm=true, returns a dry run."""
         c = rt.cluster(cluster)

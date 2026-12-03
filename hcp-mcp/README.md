@@ -63,7 +63,7 @@ Or without a container: `pip install -r requirements.txt` then
 | `HCP_MCP_TOKEN` | (required) | Bearer token clients send |
 | `HCP_MCP_BIND` / `HCP_MCP_PORT` | `127.0.0.1` / `8711` data, `8712` admin | Listen address |
 | `HCP_MCP_ALLOWED_HOSTS` | (none) | Published host name(s), for DNS-rebinding protection behind a proxy |
-| `HCP_MCP_CLUSTERS` | `lab` | Cluster names; each needs `HCP_MCP_<NAME>_ENV`, the path to its credential file |
+| `HCP_MCP_CLUSTERS` | `lab` | Comma list of cluster names; each needs `HCP_MCP_<NAME>_ENV`, the path to its credential file. The first is the default; every tool takes `cluster=` to pick another (e.g. `HCP_MCP_CLUSTERS=hcp01,hcp02`). Each cluster has its own login latch |
 | `HCP_MCP_STATE_DIR` | (none) | Writable directory where the auth latch is kept across restarts (recommended) |
 | `HCP_MCP_TENANT_PW_*` | (none) | Initial tenant-admin passwords that `create_tenant` may reference (admin profile) |
 
