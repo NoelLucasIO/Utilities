@@ -10,10 +10,11 @@ Process environment:
   HCP_MCP_<NAME>_ENV     path to that cluster's credential file for this profile
 
 Credential file (see hcp.env.example): HCP_DOMAIN, HCP_USER, HCP_PASSWORD, HCP_HASH,
-and for the data profile HCP_TENANT plus optional HCP_WRITE_ALLOWLIST (default "dev").
+optional HCP_CA_FILE (PEM bundle to trust, e.g. a private CA), and for the data profile HCP_TENANT plus optional HCP_WRITE_ALLOWLIST (default "dev").
 """
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Dict, Literal, Mapping, Optional, Tuple
@@ -55,6 +56,7 @@ class ClusterConfig:
     tenant: Optional[str]
     write_allowlist: Tuple[str, ...]
     verify_tls: bool = True
+    ca_file: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -79,6 +81,9 @@ def _cluster(name: str, path: str, profile: str) -> ClusterConfig:
         missing.append("HCP_TENANT")
     if missing:
         raise ValueError(f"cluster {name!r}: missing {', '.join(missing)} in its env file")
+    ca_file = env.get("HCP_CA_FILE") or None
+    if ca_file and not os.path.isfile(ca_file):
+        raise ValueError(f"cluster {name!r}: HCP_CA_FILE {ca_file!r} does not exist")
     hash_ = env["HCP_HASH"].lower()
     if hash_ not in ("sha256", "md5"):
         raise ValueError(f"cluster {name!r}: HCP_HASH must be sha256 or md5")
@@ -88,6 +93,7 @@ def _cluster(name: str, path: str, profile: str) -> ClusterConfig:
         tenant=env.get("HCP_TENANT") if profile == "data" else None,
         write_allowlist=_csv(env.get("HCP_WRITE_ALLOWLIST", "dev")) if profile == "data" else (),
         verify_tls=env.get("HCP_VERIFY_TLS", "true").lower() not in ("0", "false", "no"),
+        ca_file=ca_file,
     )
 
 

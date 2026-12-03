@@ -18,7 +18,8 @@ import json
 import os
 import re
 import secrets
-from typing import Any, Awaitable, Callable, Optional
+import ssl
+from typing import Any, Awaitable, Callable, Optional, Union
 
 import httpx
 
@@ -32,6 +33,14 @@ def auth_token(user: str, password: str, hash: str) -> str:
     """base64(user):hexdigest(password), as HCP's 'Authorization: HCP <token>' expects."""
     digest = hashlib.new(hash, password.encode("utf-8")).hexdigest()
     return base64.b64encode(user.encode("utf-8")).decode("ascii") + ":" + digest
+
+
+def tls_verify(cluster: ClusterConfig) -> Union[bool, ssl.SSLContext]:
+    """Verification setting for httpx: the cluster's CA bundle when one is configured (a private
+    CA such as a lab's), otherwise the default public trust store."""
+    if cluster.ca_file:
+        return ssl.create_default_context(cafile=cluster.ca_file)
+    return cluster.verify_tls
 
 
 class AuthLatched(Exception):
@@ -69,7 +78,7 @@ class HcpClient:
         self._sleep = sleep
         self._state = os.path.join(state_dir, f"latch-{cluster.name}.json") if state_dir else None
         self._auth = "HCP " + auth_token(cluster.user, cluster.password, cluster.hash)
-        self._http = httpx.AsyncClient(verify=cluster.verify_tls, timeout=30, transport=transport)
+        self._http = httpx.AsyncClient(verify=tls_verify(cluster), timeout=30, transport=transport)
         self._load_latch()
 
     # --- persistent latch ---------------------------------------------------------------

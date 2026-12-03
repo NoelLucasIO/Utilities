@@ -199,3 +199,30 @@ async def test_node_and_replication_tools_take_redact(admin_cluster):
     tools = {t.name: t for t in await mcp.list_tools()}
     for name in ("node_health", "replication_status"):
         assert "redact" in json.dumps(tools[name].input_schema)
+
+
+# --- Task 10: a private CA (the lab's vTM certificate) --------------------------------------
+def test_ca_file_setting_builds_ssl_context(tmp_path):
+    import ssl
+    import certifi
+    from hcp_mcp.client import tls_verify
+    from hcp_mcp.config import load_settings
+    f = tmp_path / "e"
+    f.write_text(f"HCP_DOMAIN=d\nHCP_USER=u\nHCP_PASSWORD=p\nHCP_HASH=sha256\nHCP_CA_FILE={certifi.where()}\n")
+    c = load_settings({"HCP_MCP_PROFILE": "admin", "HCP_MCP_TOKEN": "t", "HCP_MCP_LAB_ENV": str(f)}).clusters["lab"]
+    assert c.ca_file == certifi.where()
+    ctx = tls_verify(c)
+    assert isinstance(ctx, ssl.SSLContext) and ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
+
+
+def test_ca_file_missing_fails_at_startup(tmp_path):
+    from hcp_mcp.config import load_settings
+    f = tmp_path / "e"
+    f.write_text("HCP_DOMAIN=d\nHCP_USER=u\nHCP_PASSWORD=p\nHCP_HASH=sha256\nHCP_CA_FILE=/nonexistent/ca.pem\n")
+    with pytest.raises(ValueError, match="HCP_CA_FILE"):
+        load_settings({"HCP_MCP_PROFILE": "admin", "HCP_MCP_TOKEN": "t", "HCP_MCP_LAB_ENV": str(f)})
+
+
+def test_no_ca_file_uses_default_verification(cluster):
+    from hcp_mcp.client import tls_verify
+    assert tls_verify(cluster) is True
