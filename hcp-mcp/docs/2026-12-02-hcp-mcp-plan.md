@@ -1,7 +1,5 @@
 # hcp-mcp Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** Two privilege-separated MCP endpoints (`hcp-data`, `hcp-admin`) from one Python package, giving Claude safe read/search, admin, health and capacity-reporting access to HCP.
 
 **Repos:** Tasks 1–8 (server, tests, Containerfile) are in `NoelLucasIO/Utilities` under `hcp-mcp/`. Task 9's Ansible/AAP deployment is in `NoelLucasIO/ansible-homelab` under `hcp-mcp/`, building from a pinned Utilities tag or commit. Paths in Tasks 1–8 are relative to `Utilities/hcp-mcp/`.
