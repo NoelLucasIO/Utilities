@@ -13,5 +13,6 @@ own folder with a README covering what it fixes, how to install it, and how to r
 | [ssl-pfx-converter](ssl-pfx-converter/) | Breaks a PFX/P12 bundle (for example a Venafi download) into its private key, certificate, root and intermediate CAs, and a full chain, with legacy-encryption handling and a key/certificate match check. |
 | [hcp-mqe-search](hcp-mqe-search/) | Searches Hitachi Content Platform namespaces with the Metadata Query API (name, folder, size, date, custom metadata), lists deleted objects, and summarizes a namespace by size, age and file type. No dependencies. |
 | [hcp-mcp](hcp-mcp/) | MCP server giving Claude safe access to Hitachi Content Platform: data browsing, metadata search, admin, capacity and replication health reporting across one or more clusters, with dry-run-first changes and lockout-safe authentication. [Write-up](https://ai.noellucas.io/hcp-mcp.html). |
+| [rhino-kvm-build](rhino-kvm-build/) | Builds a single-node VSP One Object S Series 4.4.x ("Rhino") lab VM on KVM/libvirt from the install ISO: answers the installer, prepares the image offline, runs the application install, and prints the setup-wizard values. **Only for non-production dev use.** |
 
 Author: Noel Lucas
