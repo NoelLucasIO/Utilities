@@ -1,0 +1,6 @@
+# Pinned; the image is rebuilt when this file or vsp1o_mcp/ changes.
+mcp==2.3.0
+uvicorn==0.54.0
+httpx==0.29.0
+botocore==1.44.19
+asyncssh==2.24.2

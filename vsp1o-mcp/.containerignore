@@ -1,0 +1,5 @@
+*
+!requirements.txt
+!constraints.txt
+!vsp1o_mcp/
+vsp1o_mcp/__pycache__/

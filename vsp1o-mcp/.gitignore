@@ -1,0 +1,14 @@
+# Never commit credentials, keys or the vendor's OpenAPI document.
+*.env
+!vsp1o.env.example
+*.key
+*_key
+*.pem
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*mapi*.json
+state/
+__pycache__/
+.pytest_cache/

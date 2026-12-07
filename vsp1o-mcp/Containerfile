@@ -1,0 +1,14 @@
+# vsp1o-mcp MCP server. Build: podman build -t vsp1o-mcp . (from this directory)
+# Pinned by digest (ubi10/python-312-minimal as of 2026-12-03); bump deliberately.
+ARG BASE=registry.access.redhat.com/ubi10/python-312-minimal@sha256:8029c17e3c39ab2ee2a4ac22538ea3f3dd361343ea279a8f39bb0637944955c1
+FROM ${BASE}
+
+WORKDIR /opt/vsp1o-mcp
+COPY --chmod=0644 requirements.txt constraints.txt ./
+RUN pip install --no-cache-dir -r requirements.txt -c constraints.txt
+COPY --chmod=0755 vsp1o_mcp/ ./vsp1o_mcp/
+
+USER 1001
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 VSP1O_MCP_STATE_DIR=/var/lib/vsp1o-mcp
+EXPOSE 8721 8722 8723
+ENTRYPOINT ["python3", "-m", "vsp1o_mcp"]
