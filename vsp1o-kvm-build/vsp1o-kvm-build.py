@@ -45,7 +45,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.11.0"
+VERSION = "0.11.1"
 URI = "qemu:///system"
 STEPS = ["check", "vms", "install", "prep", "deploy", "ftc", "verify", "keycloak", "cert", "storage"]
 OPTIONAL_STEPS = ["keycloak", "cert", "storage"]
@@ -1470,7 +1470,9 @@ def step_storage(cfg):
     for sc in r.get("storageComponents") or []:
         if (sc.get("storageComponentConfig") or {}).get("label") == cfg["sc_name"]:
             existing = sc
-    if existing and existing.get("state") == "ACTIVE":
+    # the list reports the state inside storageComponentConfig (the activate response has it at the top)
+    state = existing and (existing.get("state") or (existing.get("storageComponentConfig") or {}).get("state"))
+    if existing and state == "ACTIVE":
         info(f"storage component {cfg['sc_name']} already exists and is ACTIVE (id {existing.get('id')})")
         return
 
@@ -1520,6 +1522,9 @@ def step_storage(cfg):
         r = r or {}
         if st == 200 and (r.get("verified") or r.get("state") == "ACTIVE"):
             info(f"storage component {cfg['sc_name']} is ACTIVE")
+            return
+        if r.get("code") == "StorageComponentInvalidState" and r.get("details") == "ACTIVE":
+            info(f"storage component {cfg['sc_name']} is already ACTIVE")
             return
         msg = f"HTTP {st} {r.get('errorCode', '')} {r.get('errorMessage', r.get('message', ''))}".strip()
         if 400 <= st < 500 and st not in (408, 429):
