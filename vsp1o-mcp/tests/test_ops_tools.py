@@ -134,3 +134,40 @@ async def test_logs_mask_secrets(ops):
     fake.kubectl = logs
     ok, r = await call(mcp, "pod_logs", namespace="vspo-gms", pod="keycloak-0")
     assert "hunter2" not in str(r) and "abc.def" not in str(r)
+
+
+async def test_ssh_sessions_capped_and_retried(lab_env, tmp_path):
+    import asyncio
+
+    import asyncssh
+
+    from vsp1o_mcp import ssh as sshmod
+    from vsp1o_mcp.config import load_settings
+    _, env = lab_env
+    c = load_settings({"VSP1O_MCP_PROFILE": "ops", "VSP1O_MCP_TOKEN": "x" * 20,
+                       "VSP1O_MCP_LAB_ENV": env}).clusters["lab"]
+    state = {"open": 0, "peak": 0, "refusals": 1}
+
+    class Proc:
+        stdout, stderr, exit_status = "ok", "", 0
+
+    class Conn:
+        def is_closed(self):
+            return False
+
+        async def run(self, cmd, input=None, check=False):
+            if state["refusals"]:
+                state["refusals"] -= 1
+                raise asyncssh.ChannelOpenError(2, "open failed")
+            state["open"] += 1
+            state["peak"] = max(state["peak"], state["open"])
+            await asyncio.sleep(0.01)
+            state["open"] -= 1
+            return Proc()
+
+    async def connector(*a, **k):
+        return Conn()
+    r = sshmod.NodeRunner(c, state_dir=str(tmp_path), connector=connector)
+    results = await asyncio.gather(*(r.run(["true"]) for _ in range(10)))
+    assert all(x.rc == 0 for x in results)
+    assert state["peak"] <= sshmod.CHANNELS_PER_HOST == 3

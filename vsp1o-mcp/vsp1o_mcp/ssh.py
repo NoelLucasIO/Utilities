@@ -19,7 +19,8 @@ from .latch import Latch
 
 KUBECTL = ["/var/lib/rancher/rke2/bin/kubectl", "--kubeconfig", "/etc/rancher/rke2/rke2.yaml"]
 MAX_OUTPUT = 32 * 1024 * 1024        # kubectl get pods -A -o json is ~6.5 MB on a 3.4 lab
-CHANNELS_PER_HOST = 4                  # sshd's MaxSessions defaults to 10 per connection
+CHANNELS_PER_HOST = 3                  # VSP One Object nodes set sshd MaxSessions 4 (3.4.1); a closing
+                                       # session still counts for a moment, so stay one below it
 
 
 @dataclass
@@ -101,7 +102,11 @@ class NodeRunner:
         slot = self._slots.setdefault(host, asyncio.Semaphore(CHANNELS_PER_HOST))
         try:
             async with slot:
-                proc = await asyncio.wait_for(conn.run(cmd, input=stdin, check=False), timeout)
+                try:
+                    proc = await asyncio.wait_for(conn.run(cmd, input=stdin, check=False), timeout)
+                except asyncssh.ChannelOpenError:
+                    await asyncio.sleep(1)          # one retry: a session that just ended may still count
+                    proc = await asyncio.wait_for(conn.run(cmd, input=stdin, check=False), timeout)
         except asyncio.TimeoutError:
             raise SshError(f"{host}: timed out after {timeout:.0f}s: {argv[0]} ...") from None
         except asyncssh.ChannelOpenError as exc:
