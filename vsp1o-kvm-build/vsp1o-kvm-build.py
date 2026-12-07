@@ -45,7 +45,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.10.5"
+VERSION = "0.11.0"
 URI = "qemu:///system"
 STEPS = ["check", "vms", "install", "prep", "deploy", "ftc", "verify", "keycloak", "cert", "storage"]
 OPTIONAL_STEPS = ["keycloak", "cert", "storage"]
@@ -53,6 +53,7 @@ SDT = "/opt/sdt"
 PDS = f"{SDT}/sdt_layer/platform_deployment_service"
 KUBECTL = "/var/lib/rancher/rke2/bin/kubectl --kubeconfig /etc/rancher/rke2/rke2.yaml"
 SDT_FLAGS = "-lab -control-plane-nodes converged -object-only -skip node_drive_analysis"
+CSR_READY = 3    # exit code: manual signing, --no-prompts, no REGION_CERT: the CSR is waiting
 MINIMAL = {"vcpus": 12, "mem_boot_gib": 34, "mem_max_gib": 38, "disk_gb": 400}
 
 LOG = None
@@ -1399,6 +1400,11 @@ def step_cert(cfg):
              "--provisioner-password-file", cfg["step_password_file"], "--ca-url", cfg["step_ca_url"],
              "--root", root, "--not-after", f"{cfg['cert_hours']}h", "--force"])
     else:
+        if not os.environ.get("REGION_CERT") and ARGS.no_prompts:
+            # unattended two-pass signing (e.g. from Ansible): stop here with the CSR; the next
+            # run with REGION_CERT set reuses this pending CSR and uploads the certificate
+            info(f"CSR ready in {csr}; sign it and rerun with REGION_CERT=<signed PEM> --only cert")
+            sys.exit(CSR_READY)
         print(f"\n  Sign {csr} with your CA, then give the path of the signed certificate (PEM).")
         crt = os.environ.get("REGION_CERT") or ask("Signed certificate file",
                                                    crt if os.path.exists(crt) else None, v_file)

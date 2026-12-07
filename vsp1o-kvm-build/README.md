@@ -86,7 +86,7 @@ Passwords and keys are never saved. They are asked when needed, or read from env
 | `NIOS_PASSWORD` | Infoblox WAPI, when the DNS records step creates records |
 | `SC_ACCESS_KEY`, `SC_SECRET_KEY` | S3 credentials for the storage component's bucket |
 | `SC_MGMT_PASSWORD` | Management API password of an S Series backend |
-| `REGION_CERT` | Path of the signed region certificate, for `manual` signing |
+| `REGION_CERT` | Path of the signed region certificate, for `manual` signing. With `--no-prompts` and no `REGION_CERT`, the `cert` step writes `<workdir>/region.csr` and exits with code 3; rerun `--only cert` with `REGION_CERT` set and it uploads the certificate for that same CSR |
 | `CERT_KEY_PASSWORD` | Password of an encrypted private key, for the `key` certificate mode |
 
 The `cert` and `storage` steps need a **System Administration** user: the one the `keycloak` step
