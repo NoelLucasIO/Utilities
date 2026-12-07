@@ -493,6 +493,7 @@ def register_data_tools(mcp: MCPServer, rt: Runtime) -> None:
             try:
                 await s3.call("get_object", Bucket=bucket, Key=k1, IfNoneMatch=h["ETag"])
             except S3Error as exc:
+                assert exc.status != 501, "not implemented (HTTP 501); VSP One Object 3.4.1 answers this way"
                 assert exc.status == 304, f"HTTP {exc.status}"
                 return "304 on If-None-Match"
             raise AssertionError("If-None-Match with the current ETag returned the object")

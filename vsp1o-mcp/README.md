@@ -36,6 +36,7 @@ object preview, presigned URLs, usage by listing, multipart uploads, tags, legal
 retention, restoring an old version, and **`s3_compat_report`**: a battery of 14 S3 behaviours
 (ETag, ranged and conditional GET, list v1/v2, versions, tagging, copy, multipart, checksums,
 presigned GET, delete markers, Object Lock) run in a scratch bucket and cleaned up afterwards.
+On the 3.4.1 lab it passes 13 of 14: a GET with `If-None-Match` answers HTTP 501 instead of 304.
 S3 Tables (Iceberg REST catalog) reads are included and marked experimental.
 
 **ops (18 tools).** **`health_report`** is the one call for "is it healthy, and if not, why": nodes,

@@ -34,7 +34,7 @@ class S3Client:
             session = botocore.session.get_session()
             verify: Any = cluster.ca_file if cluster.ca_file else cluster.verify_tls
             cfg = Config(signature_version="s3v4", s3={"addressing_style": "path"},
-                         retries={"max_attempts": 3, "mode": "standard"}, connect_timeout=10,
+                         retries={"max_attempts": 3, "mode": "standard"}, connect_timeout=10, max_pool_connections=20,
                          read_timeout=60, region_name=cluster.region)
             client = session.create_client(
                 "s3", region_name=cluster.region, endpoint_url=cluster.s3_endpoint,
