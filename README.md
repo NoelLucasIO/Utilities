@@ -3,6 +3,7 @@
 Small, self-contained fixes and tools from my Linux workstation and home lab. Each one lives in its
 own folder with a README covering what it fixes, how to install it, and how to remove it.
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/NoelLucasIO/Utilities/badge)](https://scorecard.dev/viewer/?uri=github.com/NoelLucasIO/Utilities)
 ![License: MIT](https://img.shields.io/github/license/NoelLucasIO/Utilities)
 ![Last commit](https://img.shields.io/github/last-commit/NoelLucasIO/Utilities)
 
