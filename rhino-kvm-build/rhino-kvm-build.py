@@ -17,7 +17,7 @@ What it automates (everything worked out by hand on 2026-12-05):
      installer's serial-console prompts itself.
   4. Offline (virt-customize): VM overlay (vm-*.jar, server.xml -> VmNodeObjectFactory, rhino.override),
      ahci blacklist, single-node cluster.cfg, genesis-vm.service + wrapper, three genesis VM patches,
-     bios.service disabled, install-user password age fix.
+     bios.service disabled, install-user password age fix, ext4 write barriers on (no nobarrier).
   5. Detaches the ISO, adds the DB disk (SCSI host 1 -> slot 16) and data disks (host 2) with fixed WWNs.
   6. Boots, follows genesis on the serial console until it exits, waits for the UI on :8000.
   7. Prints the values for the UI first-time setup wizard; optional snapshot.
@@ -466,6 +466,14 @@ systemctl disable bios.service || true
 
 # 6. installer sets install's password today; PASS_MIN_DAYS would block the forced change
 chage -m 0 install
+
+# 7. ext4 write barriers on. S Series mounts /, /var, /bkp and the DB disk with nobarrier, which is
+#    safe behind a battery-backed RAID cache. On a VM the guest then never flushes, and a host power
+#    cut loses hours of qcow2 writes (files read back as zeros; md_stable then fails at boot).
+for f in /etc/fstab /etc/fstab.pri /etc/fstab.alt; do [ -f "$f" ] && sed -i 's/,nobarrier / /' "$f"; done
+for f in "$P/sil/python/hds/os/storage/storagefuncs.py" /opt/rhino/sil/python/hds/os/storage/storagefuncs.py; do
+    [ -f "$f" ] && sed -i "s/'commit=15', 'barrier=0'\]/'commit=15', 'barrier=1']/" "$f"
+done
 rm -rf /tmp/rkb
 echo GUEST-SETUP-OK
 '''
@@ -546,6 +554,10 @@ rc=${PIPESTATUS[0]}
 echo "=== genesis-vm: genesis exited rc=$rc $(date) ===" | tee -a /var/log/genesis-vm.log /dev/tty1 /dev/ttyS0
 if [ $rc -eq 0 ]; then
     systemctl --no-ask-password disable bios.service 2>&1 | tee -a /var/log/genesis-vm.log
+    # ext4 write barriers on (see GUEST_SETUP step 7), in case genesis rewrote either file
+    for f in /etc/fstab /etc/fstab.pri /etc/fstab.alt; do [ -f "$f" ] && sed -i 's/,nobarrier / /' "$f"; done
+    f=/opt/rhino/sil/python/hds/os/storage/storagefuncs.py
+    [ -f "$f" ] && sed -i "s/'commit=15', 'barrier=0'\]/'commit=15', 'barrier=1']/" "$f"
     systemctl --no-ask-password disable genesis-vm.service
 fi
 exit $rc

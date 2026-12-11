@@ -158,6 +158,7 @@ above, not a single host name.
    - blacklists the `ahci` driver so SCSI host numbers are stable
    - disables `bios.service`, which otherwise holds up every boot for about 6½ minutes on a VM
    - clears the minimum password age of the `install` user
+   - turns ext4 write barriers back on (see [Write barriers](#write-barriers))
 4. **Disks.** Detaches the ISO, then adds the DB disk on controller 1 (SCSI host 1, enclosure slot 16)
    and the data disks on controller 2, each with a fixed WWN.
 5. **Application install.** Starts the VM and follows genesis on the serial console until it exits
@@ -243,6 +244,16 @@ Everything here was found in the 4.4.1.5 installer and application package.
   `Type=simple`: a `oneshot` unit keeps a job in `systemctl list-jobs`, and a genesis precheck waits for
   that list to be empty.
 
+- <a id="write-barriers"></a>**Write barriers.** S Series mounts `/`, `/var`, `/bkp` and the DB disk with
+  `nobarrier`. That is safe on the appliance, whose RAID cache has battery backup. On a VM it means the guest
+  never asks for a flush, and with `cache=none` qcow2 disks QEMU keeps the map of newly written areas in
+  memory. A host power cut then loses every write that needed new space since the VM booted, hours of
+  it, not seconds. Files read back as zeros (`cluster.cfg`, `rhino-env.cache`, the pacemaker CIB), and the
+  next boot loops on `md_stable.service` with `No module named 'hds'`. The script removes `nobarrier` from
+  `/etc/fstab`, `fstab.pri` and `fstab.alt`, and sets `barrier=1` in the DB-disk mount options in
+  `hds/os/storage/storagefuncs.py`, both before and after genesis. A software upgrade may restore either
+  file, so check `grep -E ' (/|/var|/bkp|/rhino/db_local) ' /proc/mounts` afterwards.
+
 ## Resuming and troubleshooting
 
 `--start-at` resumes a build with the saved answers:
@@ -262,6 +273,7 @@ Everything here was found in the 4.4.1.5 installer and application package.
 | genesis never starts | it waits for `multi-user.target`; `systemctl list-jobs` shows what is still starting |
 | "Database drive not found in enclosure … slot 16" | the DB disk is not on SCSI host 1: check `lsscsi` and that `ahci` is blacklisted |
 | `admin` commands fail with "Connection refused" | Tomcat is not up yet; check `pcs status` |
+| Boot loops: `md_stable.service` fails, `No module named 'hds'` | a host crash zeroed files written since boot (see [Write barriers](#write-barriers)); revert to a snapshot |
 | genesis is slow or fails around time settings | check that the NTP servers are reachable from the node's access network |
 
 ## Removing the VM
