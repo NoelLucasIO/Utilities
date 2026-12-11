@@ -4,7 +4,8 @@ Login: a Keycloak token from realm vsp-object, either Client Credentials (a conf
 with service-account roles, preferred: no password to lock out) or the password grant through
 vsp-object-client. Then GET /mapi/v1/csrf with the bearer token returns the XSRF-TOKEN and
 vertx-web.session cookies; every call sends the bearer token, the cookies and X-XSRF-TOKEN.
-Tokens live about 5 minutes: a 401 on a call starts one new login and one retry.
+Tokens live about 5 minutes: a 401 on a call starts one new login and one retry. Each login asks
+for a fresh session (no old session cookie), so it also recovers after MAPI drops its sessions.
 
 A login refused by Keycloak (invalid_grant, invalid_client, unauthorized_client) trips the
 latch: Keycloak's brute-force protection locks users, so nothing retries it.
@@ -109,6 +110,12 @@ class MapiClient:
         self._token = body["access_token"]
         self._expires = time.monotonic() + max(30, int(body.get("expires_in", 300)) - 30)
         self.identity = c.user or f"service-account-{c.client_id}"
+        # MAPI issues XSRF-TOKEN and a new vertx-web.session only to a request that carries no
+        # session cookie. The session cookie is sent by hand (self._cookie), but httpx also keeps
+        # its own jar and would replay the old vertx-web.session here; after MAPI drops its
+        # sessions (for example when the GMS Postgres primary restarts) every re-login then got
+        # 200 with no cookies and failed until the process restarted. Clear the jar first.
+        self._http.cookies.clear()
         r = await self._http.get(f"{c.mapi_base}/v1/csrf", headers={"Authorization": f"Bearer {self._token}"})
         cookies = {}
         for raw in r.headers.get_list("set-cookie"):
@@ -192,6 +199,8 @@ class MapiClient:
     def reset_latch(self) -> None:
         self.latch.reset()
         self._token = None
+        self._xsrf = self._cookie = None        # start the next login from a clean MAPI session
+        self._http.cookies.clear()
 
 
 __all__ = ["MapiClient", "MapiError", "AuthLatched", "tls_verify", "json"]
