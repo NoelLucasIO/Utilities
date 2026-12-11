@@ -5,7 +5,7 @@ with service-account roles, preferred: no password to lock out) or the password 
 vsp-object-client. Then GET /mapi/v1/csrf with the bearer token returns the XSRF-TOKEN and
 vertx-web.session cookies; every call sends the bearer token, the cookies and X-XSRF-TOKEN.
 Tokens live about 5 minutes: a 401 on a call starts one new login and one retry. Each login asks
-for a fresh session (no old session cookie), so it also recovers after MAPI drops its sessions.
+for a fresh session (it sends no old session cookie), because MAPI hands out XSRF-TOKEN only then.
 
 A login refused by Keycloak (invalid_grant, invalid_client, unauthorized_client) trips the
 latch: Keycloak's brute-force protection locks users, so nothing retries it.
@@ -110,11 +110,12 @@ class MapiClient:
         self._token = body["access_token"]
         self._expires = time.monotonic() + max(30, int(body.get("expires_in", 300)) - 30)
         self.identity = c.user or f"service-account-{c.client_id}"
-        # MAPI issues XSRF-TOKEN and a new vertx-web.session only to a request that carries no
-        # session cookie. The session cookie is sent by hand (self._cookie), but httpx also keeps
-        # its own jar and would replay the old vertx-web.session here; after MAPI drops its
-        # sessions (for example when the GMS Postgres primary restarts) every re-login then got
-        # 200 with no cookies and failed until the process restarted. Clear the jar first.
+        # MAPI answers /v1/csrf with XSRF-TOKEN and a new vertx-web.session only when the request
+        # carries no session cookie; with a live one it answers 200 and sets nothing (lab-verified
+        # 3.4.1). The session cookie is sent by hand (self._cookie), but httpx also keeps its own
+        # jar, which replayed the live vertx-web.session here. So the re-login that follows token
+        # expiry (about 4.5 minutes after a login, while the MAPI session is still alive) got no
+        # XSRF-TOKEN and failed until the process restarted. Clear the jar first.
         self._http.cookies.clear()
         r = await self._http.get(f"{c.mapi_base}/v1/csrf", headers={"Authorization": f"Bearer {self._token}"})
         cookies = {}

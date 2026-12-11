@@ -95,9 +95,9 @@ async def test_token_without_roles_explained(lab_env, tmp_path):
 
 
 class SessionFake:
-    """MAPI as observed on 3.4.1: /v1/csrf hands out XSRF-TOKEN and a new vertx-web.session only
-    when the request carries no session cookie (with any session cookie, even a dead one, it
-    answers 200 with no cookies), and calls with a dropped session get 401."""
+    """MAPI /v1/csrf as lab-verified on 3.4.1: with a live vertx-web.session cookie it answers 200
+    and sets no cookies; with no session cookie it sets XSRF-TOKEN and a new vertx-web.session.
+    Not verified: a cookie for a session MAPI no longer has. The fake treats that like no cookie."""
 
     def __init__(self):
         self.sessions = set()
@@ -113,9 +113,6 @@ class SessionFake:
                 return v
         return None
 
-    def drop_all(self):                         # e.g. the GMS Postgres primary restarted
-        self.sessions.clear()
-
     def __call__(self, req: httpx.Request) -> httpx.Response:
         url = str(req.url)
         if url.endswith("/protocol/openid-connect/token"):
@@ -124,7 +121,7 @@ class SessionFake:
         if url.endswith("/mapi/v1/csrf"):
             sid = self._session(req)
             self.csrf_cookies_seen.append(sid)
-            if sid is not None:
+            if sid in self.sessions:
                 return httpx.Response(200)
             self.n += 1
             sid = f"s{self.n}"
@@ -140,16 +137,17 @@ class SessionFake:
 
 
 @pytest.mark.asyncio
-async def test_relogin_recovers_after_mapi_drops_sessions(lab_env, tmp_path):
+async def test_relogin_after_token_expiry_with_live_session(lab_env, tmp_path):
+    # The 0.1.1 failure: the re-login after token expiry (~4.5 min) replayed the still-live
+    # session cookie on /v1/csrf, got no XSRF-TOKEN and failed until the process restarted.
     _, env = lab_env
     fake = SessionFake()
     m = MapiClient(cluster(env), state_dir=str(tmp_path), transport=httpx.MockTransport(fake), sleep=no_sleep)
     assert await m.call("POST", "/v1/storage_component/list", {}) == {"storageComponents": []}
-    fake.drop_all()
-    # 401 -> one new login; its /v1/csrf must not replay the dead session cookie
+    m._expires = 0                              # token expired; MAPI session s1 still alive
     assert await m.call("POST", "/v1/storage_component/list", {}) == {"storageComponents": []}
     assert fake.logins == 2
-    assert fake.csrf_cookies_seen == [None, None]
+    assert fake.csrf_cookies_seen == [None, None]   # re-login asked for a fresh session
 
 
 @pytest.mark.asyncio
