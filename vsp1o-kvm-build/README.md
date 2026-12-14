@@ -22,7 +22,7 @@ post-install steps.
 | `verify` | Waits for a healthy cluster, checks the S3 endpoint and node clocks, prints the URLs |
 | `keycloak` | *(optional)* Creates a local Keycloak user in the **System Administration** group |
 | `cert` | *(optional)* Replaces the region certificate through the management API: the cluster generates a CSR, which you sign with a step-ca server (`step` CLI) or by hand; or you supply a certificate and private key you already have |
-| `storage` | *(optional)* Trusts the backend's CA, then creates and activates an S Series or HCP storage component through the management API |
+| `storage` | *(optional)* Trusts the backend's CA, then creates and activates an S Series or HCP storage component through the management API. A component left INACCESSIBLE (its backend was down or rebuilt) is not activated: the step tests its connection and waits up to 15 minutes for VSP One Object to bring it back |
 
 Every VM gets a virtio memory balloon with **free page reporting**, so memory the guests free goes back
 to the host, and boots at a balloon target below its maximum memory.

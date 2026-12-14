@@ -45,7 +45,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.11.1"
+VERSION = "0.11.2"
 URI = "qemu:///system"
 STEPS = ["check", "vms", "install", "prep", "deploy", "ftc", "verify", "keycloak", "cert", "storage"]
 OPTIONAL_STEPS = ["keycloak", "cert", "storage"]
@@ -1452,6 +1452,42 @@ def trust_configmaps(cfg, hosts, chain):
         info(f"trust-man ConfigMap {name} applied")
 
 
+def sc_state(m, sid):
+    """Current state of storage component sid (the list nests it in storageComponentConfig)."""
+    st, r = m.call("/v1/storage_component/list", {"pageSize": 100})
+    for sc in r.get("storageComponents") or []:
+        if sc.get("id") == sid:
+            return sc.get("state") or (sc.get("storageComponentConfig") or {}).get("state")
+    return None
+
+
+def wait_recovered(cfg, m, sid, timeout=900):
+    """An INACCESSIBLE component cannot be activated: VSP One Object returns it to ACTIVE itself once its
+    periodic check reaches the backend again (for example after the backend was down or rebuilt).
+    Test the connection first, so wrong keys or an untrusted certificate fail fast, then wait."""
+    st, r = m.call("/v1/storage_component/test", {"id": sid}, ok=None)
+    r = r or {}
+    if st != 200 or not r.get("verified"):
+        why = (f"HTTP {st} {r.get('errorMessage', r.get('message', ''))}".strip() if st != 200
+               else "the system reports it not verified")
+        die(f"storage component {cfg['sc_name']} (id {sid}) is INACCESSIBLE and its connection test fails ({why}). "
+            "Check the backend is up, the S3 keys, the management password and that its certificate chains to "
+            "sc_ca_chain.")
+    info(f"storage component {cfg['sc_name']} is INACCESSIBLE but its connection test passes; "
+         f"waiting for VSP One Object to bring it back (up to {timeout // 60} min)")
+    end = time.time() + timeout
+    while time.time() < end:
+        time.sleep(20)
+        state = sc_state(m, sid)
+        if state == "ACTIVE":
+            info(f"storage component {cfg['sc_name']} is ACTIVE")
+            return
+        if state != "INACCESSIBLE":
+            return state            # moved to another state: let the caller activate it
+    die(f"storage component {cfg['sc_name']} stayed INACCESSIBLE for {timeout // 60} min although its connection "
+        "test passes; check it in Storage Manager")
+
+
 def step_storage(cfg):
     if not cfg.get("do_storage"):
         info("Storage component: not selected")
@@ -1517,6 +1553,10 @@ def step_storage(cfg):
         sid = r.get("id")
         info(f"storage component {cfg['sc_name']} created (id {sid})")
 
+    if sc_state(m, sid) == "INACCESSIBLE":
+        if wait_recovered(cfg, m, sid) is None:
+            return
+
     for attempt in range(10):
         st, r = m.call("/v1/storage_component/activate", {"id": sid}, ok=None)
         r = r or {}
@@ -1527,6 +1567,16 @@ def step_storage(cfg):
             info(f"storage component {cfg['sc_name']} is already ACTIVE")
             return
         msg = f"HTTP {st} {r.get('errorCode', '')} {r.get('errorMessage', r.get('message', ''))}".strip()
+        if "not in a state" in msg or r.get("code") == "StorageComponentInvalidState":
+            state = sc_state(m, sid)
+            if state == "ACTIVE":
+                info(f"storage component {cfg['sc_name']} is ACTIVE")
+                return
+            if state == "INACCESSIBLE" and wait_recovered(cfg, m, sid) is None:
+                return
+            warn(f"activation attempt {attempt + 1}: {msg} (state {state})")
+            time.sleep(30)
+            continue
         if 400 <= st < 500 and st not in (408, 429):
             hint = ""
             if "AlreadyOwned" in msg:
