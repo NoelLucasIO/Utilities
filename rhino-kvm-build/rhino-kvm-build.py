@@ -605,14 +605,20 @@ def customize(c):
         if len(f) >= 3 and f[1] == "cdrom":
             virsh("detach-disk", c["name"], f[2], "--config", check=False)
     # DB disk: controller 1 target 0 -> SCSI host 1 -> enclosure slot 16 ("KVM" dbDriveSlots)
-    disks = [("db.qcow2", c["pool"], c["db_gb"], 1, 0, "5000c5004d441000", "RHINO-DB")]
+    # File names carry the VM name, so several VMs can share one data-disk directory.
+    n = c["name"]
+    disks = [(f"{n}-db.qcow2", c["pool"], c["db_gb"], 1, 0, "5000c5004d441000", "RHINO-DB")]
     for i in range(c["data_count"]):
-        disks.append((f"data{i}.qcow2", c["data_dir"], c["data_gb"], 2, i, f"5000c5004d442{i:03x}", f"RHINO-D{i}"))
-    existing = virsh("domblklist", c["name"], "--details")
-    for fn, d, gb, ctl, tgt, wwn, ser in disks:
+        disks.append((f"{n}-data{i}.qcow2", c["data_dir"], c["data_gb"], 2, i, f"5000c5004d442{i:03x}", f"RHINO-D{i}"))
+    # Already attached? Match on the WWN, not the path (a resumed build may predate the file names).
+    attached = virsh("dumpxml", n)
+    todo = [x for x in disks if f"<wwn>{x[5]}</wwn>" not in attached]
+    clash = [str(Path(d) / fn) for fn, d, *_ in todo if (Path(d) / fn).exists()]
+    if clash:   # never overwrite: checked for every disk before creating any
+        die(f"already exist and are not attached to {n} (another VM's?): {', '.join(clash)}. "
+            "Remove or rename them, or choose another directory.")
+    for fn, d, gb, ctl, tgt, wwn, ser in todo:
         path = Path(d) / fn
-        if str(path) in existing:
-            continue
         run(["qemu-img", "create", "-f", "qcow2", path, f"{gb}G"], quiet=True)
         run(["chown", "qemu:qemu", path], check=False, quiet=True)
         run(["virt-xml", "-c", LIBVIRT, c["name"], "--add-device", "--disk",
@@ -632,7 +638,7 @@ def step_install(c):
         (pool / f).unlink(missing_ok=True)
     run(["xorriso", "-osirrox", "on", "-indev", iso, "-extract", "/kernels/bzImage", pool / "bzImage",
          "-extract", "/isolinux/initrd.img", pool / "initrd.img"], quiet=True)
-    osd = pool / "os.qcow2"
+    osd = pool / f"{c['name']}-os.qcow2"
     run(["qemu-img", "create", "-f", "qcow2", osd, f"{OS_DISK_GB}G"], quiet=True)
     # serial last = primary console, so the prompts come to the pty we drive
     kargs = ("imode=node.lab rw console=tty0 console=ttyS0,115200n1 loglevel=1 pci=noaer selinux=0 "

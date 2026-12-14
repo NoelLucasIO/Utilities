@@ -45,6 +45,13 @@ enter in the first-time setup wizard.
   networks; the node needs addresses on a network you can reach.
 - Room for thin-provisioned disks: a 60 GiB OS disk, a DB disk (default 100 GiB) and at least three
   data disks (default 100 GiB each). Actual use starts at a few GiB.
+- **Where the disks go.** If you can, put the small OS and DB disks on SSD or flash. The DB disk holds
+  the node's PostgreSQL metadata database and the OS disk takes its logs and status writes, so both
+  see small random I/O; on spinning disks every request waits on them. The large data disks can live
+  on bulk storage (HDD RAID, a big XFS volume): the script asks for their directory separately. The
+  files are named after the VM (`<name>-os.qcow2`, `<name>-db.qcow2`, `<name>-data<N>.qcow2`), so
+  several VMs can share one data-disk directory. The script refuses to overwrite a disk file that is
+  already there.
 - At least 4 vCPUs and 8 GiB of RAM for the VM (16 GiB recommended).
 
 **Software you must supply** (none of it is in this repository):
@@ -116,8 +123,8 @@ sudo ./rhino-kvm-build.py --config /var/lib/libvirt/images/rhino-lab/rhino-lab.j
 
 | Group | Questions | Defaults and rules |
 |---|---|---|
-| 1. ISO and VM | ISO path, VM name, directory for the OS and DB disks | name `rhino-lab`, `/var/lib/libvirt/images/<name>` |
-| 2. Hardware | vCPUs, RAM, DB disk size, number and size of data disks, data disk directory | 4 vCPU, 16 GiB, 100 GiB DB, 3 × 100 GiB data; minimum 3 data disks (the VM protection class is Reed-Solomon 2+1) |
+| 1. ISO and VM | ISO path, VM name, directory for the OS and DB disks | name `rhino-lab`, `/var/lib/libvirt/images/<name>`; SSD or flash if you have it |
+| 2. Hardware | vCPUs, RAM, DB disk size, number and size of data disks, data disk directory | 4 vCPU, 16 GiB, 100 GiB DB, 3 × 100 GiB data; minimum 3 data disks (the VM protection class is Reed-Solomon 2+1). Keep data disks the same size: every stripe needs three different disks, so one larger disk adds little usable space. The directory can be bulk storage, shared by several VMs |
 | 3. Networks | bridge per network; access IP/prefix, gateway and VIP; management, interconnect and BMC IP/prefix and gateways; database VIP; module-2 placeholder addresses | the four subnets must not overlap, and every gateway and VIP must be inside its subnet |
 | 4. DNS and time | DNS servers, NTP servers, timezone | comma-separated lists; timezone must exist in `/usr/share/zoneinfo` |
 | 5. Identity | node domain (FQDN), short hostname, serial number, snapshot at the end | serial must be 4 capital letters and 9 digits (for example `LABV000000001`); the UI rejects anything else |
@@ -160,7 +167,8 @@ above, not a single host name.
    - clears the minimum password age of the `install` user
    - turns ext4 write barriers back on (see [Write barriers](#write-barriers))
 4. **Disks.** Detaches the ISO, then adds the DB disk on controller 1 (SCSI host 1, enclosure slot 16)
-   and the data disks on controller 2, each with a fixed WWN.
+   and the data disks on controller 2 (slots 32 onward), each with a fixed WWN. A disk already attached
+   (matched by WWN) is skipped, so resuming is safe; an unattached file of the same name stops the run.
 5. **Application install.** Starts the VM and follows genesis on the serial console until it exits
    (about 5 minutes; 65 steps), then waits for the management UI on port 8000.
 6. **Snapshot** (optional). Shuts the VM down, takes an internal snapshot `clean-install`, starts it
