@@ -30,6 +30,7 @@ enter in the first-time setup wizard.
 - [Using a CA-signed certificate](#using-a-ca-signed-certificate)
 - [How it works](#how-it-works)
 - [Resuming and troubleshooting](#resuming-and-troubleshooting)
+- [Adding data disks later](#adding-data-disks-later)
 - [Removing the VM](#removing-the-vm)
 - [Limitations](#limitations)
 
@@ -283,6 +284,58 @@ Everything here was found in the 4.4.1.5 installer and application package.
 | `admin` commands fail with "Connection refused" | Tomcat is not up yet; check `pcs status` |
 | Boot loops: `md_stable.service` fails, `No module named 'hds'` | a host crash zeroed files written since boot (see [Write barriers](#write-barriers)); revert to a snapshot |
 | genesis is slow or fails around time settings | check that the NTP servers are reachable from the node's access network |
+
+## Adding data disks later
+
+Tested on 4.4.1.5 by adding three 1 TiB disks to a running node built with 3 × 100 GiB. The node kept
+serving throughout.
+
+**Keep disk sizes even.** On a VM every stripe is Reed-Solomon 2+1, three pieces on three different
+disks, so one large disk among small ones adds little usable space. Add disks three at a time if they are
+larger than the existing ones.
+
+**1. Attach the disks to the running VM** (on the KVM host). Data disks live on SCSI controller 2; target
+*N* is enclosure slot 32 + *N*. Give each disk the next target, a WWN ending in that target in hex, and its
+own serial:
+
+```bash
+VM=rhino-lab; N=/var/lib/libvirt/images/$VM     # or your data-disk directory
+for i in 3 4 5; do
+  sudo qemu-img create -f qcow2 $N/$VM-data$i.qcow2 1024G && sudo chown qemu:qemu $N/$VM-data$i.qcow2
+  sudo virt-xml -c qemu:///system $VM --update --add-device --disk \
+    "path=$N/$VM-data$i.qcow2,bus=scsi,cache=none,discard=unmap,wwn=5000c5004d44200$i,serial=RHINO-D$i,address.type=drive,address.controller=2,address.bus=0,address.target=$i,address.unit=0"
+done
+```
+
+The node sees them at once (`lsscsi` on the node shows `[2:0:3:0]` and so on), and its drive manager
+registers each one, but **fails** it with `failCode: MAINT_NOT_ACTIVE`: drives are only accepted during a
+maintenance procedure.
+
+**2. Why the maintenance procedure does not work on a VM.** The product's way is `admin maint start
+ADD_DRIVE`, select the empty slots, `perform`, insert the drives, `verify`, `complete`. On a VM `verify`
+fails every drive with `DRIVE_NO_SAS_ADDR`: the procedure expects a SAS address from a real enclosure,
+and a virtual SCSI disk has none.
+
+**3. What worked: add them with the drive manager directly** (on the node, as root). The drives first
+have to be out of the failed state. The sequence used:
+
+```bash
+# a) detach the new disks again (on the KVM host):  sudo virsh detach-disk <vm> sdf --live --config  (and sdg, sdh)
+# b) on the node, clear the failed records with the remove procedure
+admin maint start REMOVE_DRIVE
+admin maint candidates                   # lists only the failed new drives
+admin maint select 1:35,1:36,1:37
+admin maint perform
+admin maint verify                       # state VERIFIED, drives REMOVED
+admin maint complete
+# c) attach the disks again (step 1's virt-xml command), then:
+admin driveman add true true 35000c5004d442003 35000c5004d442004 35000c5004d442005
+admin driveman list                      # logical disks 3-5, state ADDED
+admin metrics show                       # totalStorageBytes includes them
+```
+
+`add true true` formats each disk and waits until it is added. Running `admin driveman add` straight
+after step 1, without the detach and remove, may also work; it has not been tested.
 
 ## Removing the VM
 
