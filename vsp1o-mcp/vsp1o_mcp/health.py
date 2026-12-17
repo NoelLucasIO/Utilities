@@ -273,20 +273,40 @@ def yb_findings(ns: str, s: dict) -> List[dict]:
 
 # --- RabbitMQ -----------------------------------------------------------------------------
 def parse_queues(text: str) -> List[dict]:
+    """rabbitmqctl list_queues name messages consumers type (tab-separated; header lines skipped)."""
     rows = []
     for line in text.splitlines():
         parts = line.split("\t")
         if len(parts) >= 3 and parts[1].isdigit():
-            rows.append({"queue": parts[0], "messages": int(parts[1]), "consumers": int(parts[2])
-                         if parts[2].isdigit() else None})
+            rows.append({"queue": parts[0], "messages": int(parts[1]),
+                         "consumers": int(parts[2]) if parts[2].isdigit() else None,
+                         "type": parts[3].strip() if len(parts) >= 4 else None})
     return rows
 
 
+def parse_stream_lag(consumers: List[dict]) -> Dict[str, int]:
+    """rabbitmq-streams list_stream_consumers stream offset_lag (JSON): the worst reader per stream."""
+    lag: Dict[str, int] = {}
+    for c in consumers:
+        if isinstance(c.get("offset_lag"), int):
+            lag[c["stream"]] = max(lag.get(c["stream"], 0), c["offset_lag"])
+    return lag
+
+
 def queue_findings(rows: List[dict], backlog: int = 10000) -> List[dict]:
+    """A stream keeps every message after it is read, so its length is history, not backlog: a stream
+    is judged by how far its slowest reader is behind (``lag``), a classic or quorum queue by length."""
     out = []
     for r in rows:
         if r["messages"] > 0 and r["consumers"] == 0:
             out.append(finding("warning", "rabbitmq", f"queue {r['queue']}: {r['messages']} messages and no consumer"))
+        elif r.get("type") == "stream":
+            if r.get("lag") is None:
+                if r["messages"] > backlog:
+                    out.append(finding("info", "rabbitmq", f"stream {r['queue']}: {r['messages']} messages kept, "
+                                       "reader lag unknown"))
+            elif r["lag"] > backlog:
+                out.append(finding("warning", "rabbitmq", f"stream {r['queue']}: slowest reader {r['lag']} behind"))
         elif r["messages"] > backlog:
             out.append(finding("warning", "rabbitmq", f"queue {r['queue']}: backlog {r['messages']}"))
     return out

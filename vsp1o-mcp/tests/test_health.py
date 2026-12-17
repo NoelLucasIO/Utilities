@@ -62,7 +62,40 @@ def test_certificates():
 
 def test_queues_and_verdict():
     rows = health.parse_queues("q.a\t5\t1\nq.b\t50000\t0\n")
-    assert rows[1] == {"queue": "q.b", "messages": 50000, "consumers": 0}
+    assert rows[1] == {"queue": "q.b", "messages": 50000, "consumers": 0, "type": None}
     f = health.queue_findings(rows)
     assert f and health.verdict([]) == "HEALTHY"
     assert health.next_step([]) == "Nothing to do."
+
+
+def test_streams_judged_by_reader_lag():
+    rows = health.parse_queues("name\tmessages\tconsumers\ttype\n"
+                               "vsp-object.cdc.raw\t1261283\t1\tstream\n"
+                               "vsp-object.stream.provenance\t422853\t4\tstream\n"
+                               "vsp-object.lifecycle.delete-tombstone-parts\t4\t1\tquorum\n"
+                               "q.big\t50000\t2\tclassic\n")
+    assert [r["type"] for r in rows] == ["stream", "stream", "quorum", "classic"]
+    lag = health.parse_stream_lag([{"stream": "vsp-object.cdc.raw", "offset_lag": 0},
+                                   {"stream": "vsp-object.stream.provenance", "offset_lag": 0},
+                                   {"stream": "vsp-object.stream.provenance", "offset_lag": 20001}])
+    assert lag == {"vsp-object.cdc.raw": 0, "vsp-object.stream.provenance": 20001}
+
+    # Caught-up streams with millions of retained messages are healthy; a classic backlog still is not.
+    rows[0]["lag"], rows[1]["lag"] = 0, 0
+    f = health.queue_findings(rows)
+    assert [x["finding"] for x in f] == ["queue q.big: backlog 50000"]
+
+    # A stream reader that falls behind is a warning.
+    rows[1]["lag"] = lag["vsp-object.stream.provenance"]
+    assert any(x["severity"] == "warning" and "slowest reader 20001" in x["finding"]
+               for x in health.queue_findings(rows))
+
+    # Lag unreadable: informational, does not degrade the verdict.
+    rows = health.parse_queues("s\t2000000\t1\tstream\n")
+    rows[0]["lag"] = None
+    f = health.queue_findings(rows)
+    assert f[0]["severity"] == "info" and health.verdict(f) == "HEALTHY"
+
+
+def test_parse_queues_without_type_column():
+    assert health.parse_queues("q.a\t5\t1\n")[0]["type"] is None

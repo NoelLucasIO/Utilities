@@ -95,11 +95,27 @@ async def get_yb(r: NodeRunner, ns: str) -> dict:
 
 
 async def get_queues(r: NodeRunner, ns: str) -> List[dict]:
-    res = await r.kubectl(["-n", ns, "exec", "rabbitmq-server-0", "-c", "rabbitmq", "--", "rabbitmqctl",
-                           "list_queues", "-q", "name", "messages", "consumers"], timeout=90)
+    exec_ = ["-n", ns, "exec", "rabbitmq-server-0", "-c", "rabbitmq", "--"]
+    res = await r.kubectl(exec_ + ["rabbitmqctl", "list_queues", "-q", "name", "messages", "consumers", "type"],
+                          timeout=90)
     if res.rc != 0:
         raise ToolError(f"rabbitmqctl list_queues in {ns} failed (rc {res.rc}): {res.stderr.strip()[:300]}")
-    return health.parse_queues(res.stdout)
+    rows = health.parse_queues(res.stdout)
+    streams = [q for q in rows if q["type"] == "stream"]
+    if streams:
+        # A stream's length is retained history; its backlog is the slowest reader's offset lag.
+        # If the lag can't be read, lag stays None and queue_findings reports it as unknown.
+        lag: Optional[Dict[str, int]] = None
+        res = await r.kubectl(exec_ + ["rabbitmq-streams", "list_stream_consumers", "-q", "--formatter", "json",
+                                       "stream", "offset_lag"], timeout=90)
+        if res.rc == 0:
+            try:
+                lag = health.parse_stream_lag(json.loads(res.stdout))
+            except ValueError:
+                pass
+        for q in streams:
+            q["lag"] = None if lag is None else lag.get(q["queue"])
+    return rows
 
 
 async def get_rke2_certs(r: NodeRunner) -> Dict[str, dict]:
@@ -213,7 +229,9 @@ def register_ops_tools(mcp: MCPServer, rt: Runtime) -> None:
                 for ns in sorted({p["namespace"] for p in rows if p["pod"] == "rabbitmq-server-0"}):
                     q = await safe(f"rabbitmq {ns}", get_queues(r, ns))
                     if q is not None:
-                        queues[ns] = {"queues": len(q), "messages": sum(x["messages"] for x in q)}
+                        queues[ns] = {"queues": len(q),
+                                      "messages": sum(x["messages"] for x in q if x["type"] != "stream"),
+                                      "stream_lag": {x["queue"]: x.get("lag") for x in q if x["type"] == "stream"}}
                         findings += health.queue_findings(q)
             components = None
             c = rt.cluster(cluster)
