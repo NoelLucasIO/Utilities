@@ -215,7 +215,8 @@ ConfigMaps, as the builder does), `update_storage_component`, `activate_storage_
 | `clock_status` | chrony tracking per node, offset vs NTP |
 | `certificates_expiry` | region certificate, RKE2 leaf certs per node, storage component certs |
 | `sdt_status` | `status.ini` flags, DNS/NTP mode, SDT version |
-| `prometheus_query` | read-only PromQL against the cluster's own Prometheus (allowlisted metric prefixes) |
+| `prometheus_query` | read-only instant PromQL against the cluster's own Prometheus, run inside the Prometheus pod (any metric, no allowlist) |
+| `prometheus_query_range` | the same as a range query: ISO 8601 or epoch start/end, step (default about 250 points); refused beyond 31 days or 1,000 points per series; the answer keeps at most 100 series and 20,000 points |
 | `known_issues` | the catalogue the health report uses (ASP-23579, Istio 404-vs-421 coalescing, clock drift > 0.25 s, no-DNS mode, …), each with how it's detected and what to do |
 
 **Named fixes** (dry run → confirm; each re-checks its precondition)

@@ -171,3 +171,94 @@ async def test_ssh_sessions_capped_and_retried(lab_env, tmp_path):
     results = await asyncio.gather(*(r.run(["true"]) for _ in range(10)))
     assert all(x.rc == 0 for x in results)
     assert state["peak"] <= sshmod.CHANNELS_PER_HOST == 3
+
+
+def _matrix(n_series, n_points, t0=1797700000, step=60):
+    return {"status": "success", "data": {"resultType": "matrix", "result": [
+        {"metric": {"instance": f"n{i}"}, "values": [[t0 + k * step, str(k)] for k in range(n_points)]}
+        for i in range(n_series)]}}
+
+
+@pytest.fixture
+def prom(ops):
+    """ops with a Prometheus that answers query_range with whatever body the test sets."""
+    mcp, fake = ops
+    fake.prom_body = _matrix(2, 3)
+    real = fake.kubectl
+
+    async def kubectl(args, node=None, timeout=120):
+        s = " ".join(args)
+        if "/api/v1/query_range" in s:
+            fake.commands.append(["kubectl"] + list(args))
+            return Result(fake.cluster.nodes[0], args, 0, json.dumps(fake.prom_body), "")
+        return await real(args, node=node, timeout=timeout)
+    fake.kubectl = kubectl
+    return mcp, fake
+
+
+async def test_range_query_runs_in_the_prometheus_pod(prom):
+    mcp, fake = prom
+    ok, r = await call(mcp, "prometheus_query_range", query='rate(x_total{a="b"}[5m])',
+                       start="2026-12-19T20:00:00Z", end="2026-12-19T21:00:00Z", step=60)
+    assert ok, r
+    cmd = " ".join(fake.commands[-1])
+    assert "-n vspo-s3-r1 exec prometheus-prometheus-0 -c prometheus -- wget -qO-" in cmd
+    assert "/api/v1/query_range?query=rate%28x_total%7Ba%3D%22b%22%7D%5B5m%5D%29" in cmd
+    assert "&start=1797710400&end=1797714000&step=60" in cmd
+    assert r["resultType"] == "matrix" and len(r["result"]) == 2 and not r["truncated"]
+    assert (r["start"], r["end"], r["step"]) == ("2026-12-19T20:00:00Z", "2026-12-19T21:00:00Z", 60)
+
+
+async def test_range_query_gms_scope_and_epoch_times(prom):
+    mcp, fake = prom
+    ok, r = await call(mcp, "prometheus_query_range", query="up", start="1797710400", end="1797714000",
+                       step=30, scope="gms")
+    assert ok, r
+    assert "-n vspo-gms exec prometheus-prometheus-0" in " ".join(fake.commands[-1])
+
+
+async def test_range_query_default_step_keeps_about_250_points(prom):
+    mcp, fake = prom
+    ok, r = await call(mcp, "prometheus_query_range", query="up",
+                       start="2026-12-19T00:00:00Z", end="2026-12-20T00:00:00Z")
+    assert ok, r
+    assert r["step"] == 346 and "&step=346" in " ".join(fake.commands[-1])   # ceil(86400 / 250)
+
+
+async def test_range_query_limits_are_refused_before_any_call(prom):
+    mcp, fake = prom
+    n = len(fake.commands)
+    for args, want in [
+        ({"start": "2026-12-19T21:00:00Z", "end": "2026-12-19T20:00:00Z"}, "after start"),
+        ({"start": "yesterday"}, "ISO 8601"),
+        ({"start": "2026-12-19T00:00:00Z", "end": "2026-12-20T00:00:00Z", "step": 60}, "step of at least 87"),
+        ({"start": "2026-11-01T00:00:00Z", "end": "2026-12-19T00:00:00Z", "step": 86400}, "31 days"),
+        ({"start": "2026-12-19T00:00:00Z", "end": "2026-12-19T01:00:00Z", "step": 0}, "step"),
+    ]:
+        ok, err = await call(mcp, "prometheus_query_range", query="up", **args)
+        assert not ok and want in err, (args, err)
+    ok, err = await call(mcp, "prometheus_query_range", query="", start="2026-12-19T00:00:00Z")
+    assert not ok and "1-2000" in err
+    assert len(fake.commands) == n
+
+
+async def test_range_query_output_is_capped(prom):
+    mcp, fake = prom
+    fake.prom_body = _matrix(150, 200)   # 150 series x 200 points = 30,000 points
+    ok, r = await call(mcp, "prometheus_query_range", query="up",
+                       start="2026-12-19T20:00:00Z", end="2026-12-19T23:20:00Z", step=60)
+    assert ok, r
+    assert r["truncated"] and len(r["result"]) == 100            # series cap
+    fake.prom_body = _matrix(90, 1000)   # 90 x 1000 = 90,000 points: the point cap bites first
+    ok, r = await call(mcp, "prometheus_query_range", query="up",
+                       start="2026-12-19T00:00:00Z", end="2026-12-19T16:40:00Z", step=60)
+    assert ok, r
+    assert r["truncated"] and len(r["result"]) == 20 and sum(len(s["values"]) for s in r["result"]) == 20000
+
+
+async def test_range_query_reports_prometheus_errors(prom):
+    mcp, fake = prom
+    fake.prom_body = {"status": "error", "errorType": "bad_data", "error": "parse error at char 3"}
+    ok, err = await call(mcp, "prometheus_query_range", query="up(", start="2026-12-19T20:00:00Z",
+                         end="2026-12-19T21:00:00Z", step=60)
+    assert not ok and "parse error" in err

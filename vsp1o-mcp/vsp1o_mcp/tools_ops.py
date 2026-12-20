@@ -56,6 +56,44 @@ def _json(res, what: str) -> dict:
         raise ToolError(f"{what}: unexpected output from {res.node}") from None
 
 
+# Range queries: bounded so one call can't flood the caller.
+RANGE_MAX_SPAN_S = 31 * 86400
+RANGE_MAX_POINTS_PER_SERIES = 1000
+RANGE_DEFAULT_POINTS = 250
+RANGE_MAX_SERIES = 100
+RANGE_MAX_TOTAL_POINTS = 20000
+
+
+def _instant(value: str, name: str) -> int:
+    """ISO 8601 (with a zone, or UTC when it has none) or epoch seconds -> epoch seconds."""
+    v = (value or "").strip()
+    if re.fullmatch(r"\d{9,11}(\.\d+)?", v):
+        return int(float(v))
+    try:
+        t = datetime.fromisoformat(v.replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError:
+        raise ToolError(f"{name} {value!r}: want ISO 8601 (2026-12-19T20:00:00Z) or epoch seconds") from None
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    return int(t.timestamp())
+
+
+def _iso_utc(epoch: int) -> str:
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _cap_matrix(result: list) -> tuple:
+    """At most RANGE_MAX_SERIES series and RANGE_MAX_TOTAL_POINTS points, whole series only."""
+    out, total = [], 0
+    for series in result[:RANGE_MAX_SERIES]:
+        n = len(series.get("values") or [])
+        if total + n > RANGE_MAX_TOTAL_POINTS:
+            break
+        out.append(series)
+        total += n
+    return out, len(out) < len(result)
+
+
 def _out(rt: Runtime, cluster: Optional[str], data: Any, fmt: Fmt, redact: bool) -> Any:
     if redact:
         data = Redactor.for_cluster(rt.cluster(cluster)).redact(data)
@@ -427,6 +465,47 @@ def register_ops_tools(mcp: MCPServer, rt: Runtime) -> None:
             return {"resultType": data.get("resultType"), "result": data.get("result", [])[:500],
                     "truncated": len(data.get("result", [])) > 500}
         return await rt.run("prometheus_query", go())
+
+    @mcp.tool()
+    async def prometheus_query_range(query: str, start: str, end: Optional[str] = None,
+                                     step: Optional[int] = None, scope: Literal["region", "gms"] = "region",
+                                     cluster: Optional[str] = None) -> dict:
+        """Range PromQL query against the cluster's own Prometheus (region or GMS), run inside the
+        Prometheus pod like prometheus_query. Read-only. start/end: ISO 8601 or epoch seconds (end
+        defaults to now); step in seconds (default: about 250 points). Limits: 31 days, 1,000 points
+        per series, and the answer keeps at most 100 series and 20,000 points (truncated says so)."""
+        if not query or len(query) > 2000:
+            raise ToolError("query must be 1-2000 characters")
+        t0 = _instant(start, "start")
+        t1 = _instant(end, "end") if end else int(datetime.now(timezone.utc).timestamp())
+        span = t1 - t0
+        if span <= 0:
+            raise ToolError(f"end ({_iso_utc(t1)}) must be after start ({_iso_utc(t0)})")
+        if span > RANGE_MAX_SPAN_S:
+            raise ToolError(f"span {span // 86400} days is more than 31 days; narrow start/end")
+        if step is None:
+            step = max(1, -(-span // RANGE_DEFAULT_POINTS))
+        if step < 1:
+            raise ToolError("step must be at least 1 second")
+        if span // step > RANGE_MAX_POINTS_PER_SERIES:
+            raise ToolError(f"{span // step} points per series is more than {RANGE_MAX_POINTS_PER_SERIES}: "
+                            f"use a step of at least {-(-span // RANGE_MAX_POINTS_PER_SERIES)} s")
+        r = rt.ssh(cluster)
+        ns = f"vspo-s3-{r.cluster.region}" if scope == "region" else "vspo-gms"
+        url = (f"http://127.0.0.1:9090/api/v1/query_range?query={urllib.parse.quote(query, safe='')}"
+               f"&start={t0}&end={t1}&step={step}")
+
+        async def go():
+            res = await r.kubectl(["-n", ns, "exec", "prometheus-prometheus-0", "-c", "prometheus", "--",
+                                   "wget", "-qO-", url], timeout=90)
+            body = _json(res, "Prometheus range query")
+            if body.get("status") != "success":
+                raise ToolError(f"Prometheus: {body.get('error') or body}")
+            data = body["data"]
+            result, truncated = _cap_matrix(data.get("result", []))
+            return {"resultType": data.get("resultType"), "start": _iso_utc(t0), "end": _iso_utc(t1),
+                    "step": step, "result": result, "truncated": truncated}
+        return await rt.run("prometheus_query_range", go())
 
     @mcp.tool()
     async def known_issues() -> dict:

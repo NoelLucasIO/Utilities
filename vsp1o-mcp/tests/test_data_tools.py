@@ -104,3 +104,65 @@ async def test_catalog_paths_are_validated(data):
     mcp, _ = data
     ok, err = await call(mcp, "tables_list", prefix="p", namespace="../../admin")
     assert not ok and "invalid catalog path" in err
+
+
+# Every data tool is classed here. A new tool fails test_every_data_tool_is_classified until it
+# is added to one set, and every write tool must be refused for a read-only identity.
+READ_TOOLS = {"ping", "list_buckets", "bucket_info", "list_objects", "list_versions", "stat_object",
+              "get_object", "presign_url", "bucket_usage", "list_multipart_uploads",
+              "tables_catalog_config", "tables_namespaces", "tables_list", "tables_describe",
+              "reset_auth_latch"}
+WRITE_CALLS = {
+    "put_object": {"key": "k", "content": "x"},
+    "copy_object": {"source_bucket": "cmt4-m3a", "source_key": "a", "key": "b"},
+    "restore_version": {"key": "k", "version_id": "v"},
+    "delete_object": {"key": "k"},
+    "delete_version": {"key": "k", "version_id": "v", "acknowledge": "cmt4-m3a/k@v"},
+    "set_object_tags": {"key": "k", "tags": {"a": "b"}},
+    "set_legal_hold": {"key": "k", "on": True},
+    "set_retention": {"key": "k", "retain_until": "2030-01-01T00:00:00Z", "acknowledge": "cmt4-m3a/k"},
+    "abort_multipart_upload": {"key": "k", "upload_id": "u"},
+    "create_bucket": {"acknowledge": "cmt4-m3a"},
+    "delete_bucket": {"acknowledge": "cmt4-m3a"},
+    "s3_compat_report": {},
+}
+
+
+@pytest.fixture
+def two_identities(make, lab_env):
+    """The lab identity plus a read-only one (empty write allowlist) for another user's bucket."""
+    tmp, _ = lab_env
+    env = tmp / "cmt4.env"
+    env.write_text("\n".join(["VSP1O_ACCESS_DOMAIN=vsp1o.example.com", "VSP1O_REGION=r1",
+                              "VSP1O_S3_ACCESS_KEY=AKIAREADER", "VSP1O_S3_SECRET_KEY=reader-secret-value",
+                              "VSP1O_WRITE_ALLOWLIST=", "VSP1O_LAB=true", ""]))
+    mcp, rt = make("data", VSP1O_MCP_CLUSTERS="lab,cmt4", VSP1O_MCP_CMT4_ENV=str(env))
+    stub = Stubber(rt.s3("cmt4")._client)
+    stub.activate()
+    yield mcp, rt, stub
+    stub.deactivate()
+
+
+def test_every_data_tool_is_classified(data):
+    mcp, _ = data
+    names = {t.name for t in mcp._tool_manager.list_tools()}
+    assert names == READ_TOOLS | set(WRITE_CALLS), (names - READ_TOOLS - set(WRITE_CALLS),
+                                                    (READ_TOOLS | set(WRITE_CALLS)) - names)
+
+
+async def test_read_only_identity_refuses_every_write(two_identities):
+    mcp, rt, stub = two_identities
+    assert rt.cluster("cmt4").write_allowlist == ()
+    for tool, args in WRITE_CALLS.items():
+        if tool != "s3_compat_report":
+            args = {"bucket": "cmt4-m3a", **args}
+        ok, err = await call(mcp, tool, confirm=True, cluster="cmt4", **args)
+        assert not ok and "allowlist" in err, (tool, err)
+    stub.assert_no_pending_responses()
+
+
+async def test_read_only_identity_still_reads(two_identities):
+    mcp, _, stub = two_identities
+    stub.add_response("list_buckets", {"Buckets": [{"Name": "cmt4-m3a"}], "Owner": {"DisplayName": "cmt4"}})
+    ok, rows = await call(mcp, "list_buckets", cluster="cmt4")
+    assert ok and [(r["bucket"], r["writable_here"]) for r in rows] == [("cmt4-m3a", False)]

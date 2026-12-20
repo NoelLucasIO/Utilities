@@ -39,12 +39,13 @@ presigned GET, delete markers, Object Lock) run in a scratch bucket and cleaned 
 On the 3.4.1 lab it passes 13 of 14: a GET with `If-None-Match` answers HTTP 501 instead of 304.
 S3 Tables (Iceberg REST catalog) reads are included and marked experimental.
 
-**ops (18 tools).** **`health_report`** is the one call for "is it healthy, and if not, why": nodes,
+**ops (19 tools).** **`health_report`** is the one call for "is it healthy, and if not, why": nodes,
 pods, failed job pods, YugabyteDB masters and tablet servers, RabbitMQ queues, node clocks, cluster
 DNS forwarding, region and RKE2 certificate expiry, and storage component state, turned into a
 verdict (HEALTHY, DEGRADED, CRITICAL), ranked findings matched to known issues, and the next step.
 Also nodes, pods, logs (secrets masked), describe, YugabyteDB, RabbitMQ, clocks, certificates, SDT
-state, PromQL against the cluster's own Prometheus, and the known-issues catalogue. Fixes are a
+state, PromQL (instant and range, bounded) against the cluster's own Prometheus, and the
+known-issues catalogue. Fixes are a
 short named list, never free-form commands: clean up failed job pods, restart a deployment, rotate a
 node's RKE2 certificates (refused while any node is NotReady), and a lab-only Istio CPU fix.
 
@@ -98,6 +99,16 @@ even though the token holds the right roles).
 Create a user in the **S3 Bucket Management** group, generate its S3 keys, and create the scratch
 bucket (`mcp-scratch`) it may write to. Give the user read access to anything else you want it to
 see.
+
+On 3.4.1 one S3 user can't read another user's bucket (bucket policies answer NotImplemented, ACL
+grants InvalidArgument). To read such a bucket, add a second cluster entry with that bucket owner's
+keys and an **empty** `VSP1O_WRITE_ALLOWLIST=`: every write tool then refuses before any S3 call
+(`tests/test_data_tools.py` checks each one), and tools pick it with `cluster="<name>"`:
+
+```bash
+VSP1O_MCP_CLUSTERS=lab,cmt4
+VSP1O_MCP_CMT4_ENV=/run/secrets/vsp1o-cmt4.env    # same access domain and region, the owner's keys
+```
 
 ### ops: the platform key
 
