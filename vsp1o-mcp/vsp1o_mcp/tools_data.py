@@ -105,7 +105,8 @@ def register_data_tools(mcp: MCPServer, rt: Runtime) -> None:
     async def list_objects(bucket: str, prefix: str = "", delimiter: Optional[str] = "/", limit: int = 1000,
                            cluster: Optional[str] = None, format: Fmt = "json", redact: bool = False) -> Any:
         """Objects (latest versions) under a prefix. With delimiter="/" (default) sub-prefixes are
-        returned as folders; delimiter=None lists recursively. Up to limit (max 10000)."""
+        returned as folders (in csv/markdown: rows with type=folder); delimiter=None lists
+        recursively. Up to limit (max 10000)."""
         s3 = rt.s3(cluster)
         limit = max(1, min(limit, 10000))
 
@@ -126,7 +127,11 @@ def register_data_tools(mcp: MCPServer, rt: Runtime) -> None:
             return rows[:limit], folders, bool(token)
         rows, folders, more = await rt.run("list_objects", go())
         if format != "json":
-            return view(cluster, rows, format, redact)
+            table = rows
+            if folders:  # one table: folders as rows beside the objects, in key order
+                table = sorted([dict(r, type="object") for r in rows] +
+                               [{"key": f, "type": "folder"} for f in folders], key=lambda r: r["key"])
+            return view(cluster, table, format, redact)
         return view(cluster, {"objects": rows, "folders": folders, "truncated": more}, redact=redact)
 
     @mcp.tool()

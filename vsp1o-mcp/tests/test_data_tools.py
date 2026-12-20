@@ -166,3 +166,17 @@ async def test_read_only_identity_still_reads(two_identities):
     stub.add_response("list_buckets", {"Buckets": [{"Name": "cmt4-m3a"}], "Owner": {"DisplayName": "cmt4"}})
     ok, rows = await call(mcp, "list_buckets", cluster="cmt4")
     assert ok and [(r["bucket"], r["writable_here"]) for r in rows] == [("cmt4-m3a", False)]
+
+
+async def test_list_objects_tables_keep_folders(data):
+    """csv and markdown show the sub-prefixes too (they used to drop them), in key order."""
+    mcp, stub = data
+    resp = {"Contents": [{"Key": "d/b.bin", "Size": 4, "ETag": '"e"', "StorageClass": "STANDARD"}],
+            "CommonPrefixes": [{"Prefix": "d/a/"}, {"Prefix": "d/c/"}], "IsTruncated": False}
+    for fmt in ("csv", "markdown"):
+        stub.add_response("list_objects_v2", resp)
+        ok, out = await call(mcp, "list_objects", bucket="prod", prefix="d/", format=fmt)
+        assert ok, out
+        lines = [l for l in out.splitlines() if "d/" in l]
+        assert [l.split("d/")[1].split(",")[0].split(" ")[0] for l in lines] == ["a/", "b.bin", "c/"], out
+        assert "folder" in lines[0] and "object" in lines[1], out
