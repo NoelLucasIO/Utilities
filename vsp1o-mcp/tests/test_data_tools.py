@@ -260,3 +260,51 @@ async def test_hash_objects_compare_to_needs_sha256_hex(data):
     mcp, _ = data
     ok, err = await call(mcp, "hash_objects", bucket="b", compare_to={"a": "nothex"})
     assert not ok and "sha256" in err
+
+
+@pytest.fixture
+def manifests(serial, tmp_path, monkeypatch):
+    monkeypatch.setattr(serial, "MANIFEST_DIR", str(tmp_path))
+    return tmp_path
+
+
+async def test_hash_objects_compare_file_pages_by_line(data, manifests):
+    """A sha256sum-format manifest on the server: the key list never passes through the chat."""
+    mcp, stub = data
+    (manifests / "run97.sha256").write_text(
+        f"{_sha(b'a')}  a\n{_sha(b'b')}  b\n{_sha(b'c')} *dir/c d\n")
+    stub.add_response("get_object", {"Body": _body(b"a")}, {"Bucket": "b", "Key": "a"})
+    stub.add_response("get_object", {"Body": _body(b"x")}, {"Bucket": "b", "Key": "b"})
+    ok, r = await call(mcp, "hash_objects", bucket="b", compare_file="run97.sha256", limit=2)
+    assert ok, r
+    assert (r["lines"], r["checked"], r["match"], r["mismatch"], r["next_cursor"]) == (3, 2, 1, 1, "2"), r
+    stub.add_client_error("get_object", "NoSuchKey", http_status_code=404,
+                          expected_params={"Bucket": "b", "Key": "dir/c d"})
+    ok, r = await call(mcp, "hash_objects", bucket="b", compare_file="run97.sha256", cursor="2")
+    assert ok, r
+    assert (r["checked"], r["missing"], r["next_cursor"]) == (1, 1, None), r
+    assert r["problems"][0]["line"] == 3
+
+
+async def test_hash_objects_compare_file_stays_in_its_directory(data, manifests):
+    mcp, _ = data
+    for name in ("../etc/passwd", "a/b", ".hidden", ""):
+        ok, err = await call(mcp, "hash_objects", bucket="b", compare_file=name)
+        assert not ok and "compare_file" in err, (name, err)
+
+
+async def test_hash_objects_compare_file_rejects_a_bad_line(data, manifests):
+    mcp, _ = data
+    (manifests / "bad.sha256").write_text(f"{_sha(b'a')}  a\nnot a sha line\n")
+    ok, err = await call(mcp, "hash_objects", bucket="b", compare_file="bad.sha256")
+    assert not ok and "line 2" in err
+
+
+async def test_hash_objects_compare_stops_at_the_byte_budget(data, serial, manifests, monkeypatch):
+    mcp, stub = data
+    monkeypatch.setattr(serial, "HASH_MAX_BYTES", 3)
+    (manifests / "m.sha256").write_text(f"{_sha(b'aaaa')}  a\n{_sha(b'bbbb')}  b\n")
+    stub.add_response("get_object", {"Body": _body(b"aaaa")}, {"Bucket": "b", "Key": "a"})
+    ok, r = await call(mcp, "hash_objects", bucket="b", compare_file="m.sha256")
+    assert ok, r
+    assert (r["checked"], r["match"], r["next_cursor"], r["stopped"]) == (1, 1, "1", "bytes"), r

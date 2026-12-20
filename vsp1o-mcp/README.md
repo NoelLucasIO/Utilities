@@ -41,7 +41,10 @@ S3 Tables (Iceberg REST catalog) reads are included and marked experimental.
 **`hash_objects`** reads objects in full on the server and returns only their SHA-256 (a prefix,
 flat, or every version; at most 10,000 objects and 10 GiB a call, with a cursor), or checks a
 `{key: sha256}` map and returns counts plus the keys that mismatch or are missing: an independent
-check of a migration tool's evidence. It is a read, so a read-only identity can use it.
+check of a migration tool's evidence. It is a read, so a read-only identity can use it. For large
+checks, `compare_file` reads a `sha256sum`-format manifest from the server's manifest directory
+(`VSP1O_MCP_MANIFEST_DIR`, default `/manifests`, mounted read-only by the deploy), a page of lines
+at a time, so the key list never passes through the chat.
 
 **ops (19 tools).** **`health_report`** is the one call for "is it healthy, and if not, why": nodes,
 pods, failed job pods, YugabyteDB masters and tablet servers, RabbitMQ queues, node clocks, cluster

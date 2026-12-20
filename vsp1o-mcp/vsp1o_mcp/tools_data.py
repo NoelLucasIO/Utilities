@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import os
 import re
 import time
 import uuid
@@ -35,6 +36,10 @@ HASH_MAX_BYTES = 10 * 1024 ** 3   # bytes read per hash_objects call
 HASH_PARALLEL = 16                # objects read at once
 HASH_CHUNK = 1024 * 1024
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+# compare_file manifests (sha256sum format) are read from here; the deploy mounts a host
+# directory read-only.
+MANIFEST_DIR = os.environ.get("VSP1O_MCP_MANIFEST_DIR", "/manifests")
+_MANIFEST_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 _SEGMENT = re.compile(r"^[A-Za-z0-9_.:%-]{1,255}$")
 
 
@@ -214,14 +219,39 @@ def register_data_tools(mcp: MCPServer, rt: Runtime) -> None:
     @mcp.tool()
     async def hash_objects(bucket: str, prefix: str = "", versions: bool = False, cursor: Optional[str] = None,
                            limit: int = 1000, compare_to: Optional[Dict[str, str]] = None,
+                           compare_file: Optional[str] = None,
                            cluster: Optional[str] = None, format: Fmt = "json", redact: bool = False) -> Any:
         """SHA-256 of objects, read in full on the server; no content is returned. Lists the prefix
         flat (no delimiter: every object below it) after cursor, up to limit objects (max 10000)
         and 10 GiB per call; next_cursor continues. versions=true hashes every version (delete
         markers skipped). compare_to={key: sha256 hex} instead checks those keys (latest version)
-        and returns counts plus only the keys that mismatch or are missing."""
+        and returns counts plus only the keys that mismatch or are missing. compare_file names a
+        manifest in the server's manifest directory, in sha256sum format ("<sha256>  <key>" per
+        line), so a large key list never passes through the chat; it is checked from line cursor
+        (0-based), limit lines at a time, and next_cursor is the next line. Comparisons also stop
+        at 10 GiB read (stopped="bytes")."""
         s3 = rt.s3(cluster)
         limit = max(1, min(limit, HASH_MAX_OBJECTS))
+        manifest: Optional[List[tuple]] = None  # (line number, key, sha256)
+        if compare_file is not None:
+            if compare_to is not None:
+                raise ToolError("give compare_to or compare_file, not both")
+            if not _MANIFEST_NAME.match(compare_file or ""):
+                raise ToolError("compare_file is a file name in the manifest directory (letters, digits, . _ -)")
+            path = os.path.join(MANIFEST_DIR, compare_file)
+            try:
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+            except OSError as exc:
+                raise ToolError(f"compare_file {compare_file}: {exc.strerror}") from None
+            manifest = []
+            for n, line in enumerate(text.splitlines(), 1):
+                if not line.strip():
+                    continue
+                h, rest = line[:64].lower(), line[64:]
+                if not _SHA256.match(h) or len(rest) < 3 or rest[0] != " " or rest[1] not in " *":
+                    raise ToolError(f"compare_file {compare_file}: line {n} is not '<sha256>  <key>'")
+                manifest.append((n, rest[2:], h))
         if compare_to is not None:
             if not compare_to or len(compare_to) > HASH_MAX_OBJECTS:
                 raise ToolError(f"compare_to takes 1 to {HASH_MAX_OBJECTS} keys")
@@ -246,12 +276,19 @@ def register_data_tools(mcp: MCPServer, rt: Runtime) -> None:
             except S3Error as exc:
                 return dict(row, error=exc.code)
 
-        async def run_all(items: List[tuple]) -> List[dict]:
+        async def run_all(items: List[tuple], budget: bool = False) -> List[dict]:
+            """With budget, objects not started once HASH_MAX_BYTES have been read come back as
+            {"skipped": True} (the caller continues from the first one)."""
             sem = asyncio.Semaphore(HASH_PARALLEL)
+            read = [0]
 
             async def guarded(it):
                 async with sem:
-                    return await one(*it)
+                    if budget and read[0] >= HASH_MAX_BYTES:
+                        return {"key": it[0], "skipped": True}
+                    row = await one(*it)
+                    read[0] += row.get("size", 0)
+                    return row
             return list(await asyncio.gather(*(guarded(it) for it in items)))
 
         async def listed() -> tuple:
@@ -281,19 +318,39 @@ def register_data_tools(mcp: MCPServer, rt: Runtime) -> None:
             return out[:limit], True
 
         async def go():
-            if compare_to is not None:
-                keys = sorted(compare_to)
-                rows = await run_all([(k, None) for k in keys])
-                res = {"checked": len(rows), "match": 0, "mismatch": 0, "missing": 0, "error": 0, "problems": []}
-                for row in rows:
-                    want = str(compare_to[row["key"]]).lower()
+            if compare_to is not None or manifest is not None:
+                if manifest is not None:
+                    try:
+                        start = int(cursor or 0)
+                    except ValueError:
+                        raise ToolError("with compare_file, cursor is a line offset (0, 1000, ...)") from None
+                    batch = manifest[start:start + limit]
+                    entries = [(n, k, h) for n, k, h in batch]
+                else:
+                    start, entries = 0, [(None, k, str(compare_to[k]).lower()) for k in sorted(compare_to)]
+                rows = await run_all([(k, None) for _, k, _ in entries], budget=True)
+                res = {"checked": 0, "match": 0, "mismatch": 0, "missing": 0, "error": 0, "problems": []}
+                skipped_at = None
+                for i, ((n, _, want), row) in enumerate(zip(entries, rows)):
+                    if row.get("skipped"):
+                        skipped_at = i if skipped_at is None else skipped_at
+                        continue
                     if "sha256" in row:
                         result = "match" if row["sha256"] == want else "mismatch"
                     else:
                         result = "missing" if row["error"] in ("NoSuchKey", "404", "NotFound") else "error"
+                    res["checked"] += 1
                     res[result] += 1
                     if result != "match":
-                        res["problems"].append(dict(row, result=result, expected=want))
+                        res["problems"].append(dict(row, result=result, expected=want,
+                                                    **({"line": n} if n is not None else {})))
+                res["stopped"] = "bytes" if skipped_at is not None else None
+                if manifest is not None:
+                    nxt = start + (skipped_at if skipped_at is not None else len(entries))
+                    res.update(file=compare_file, lines=len(manifest),
+                               next_cursor=str(nxt) if nxt < len(manifest) else None)
+                elif skipped_at is not None:
+                    res["not_checked"] = [k for (_, k, _), r in zip(entries, rows) if r.get("skipped")]
                 return res
             items, more = await listed()
             take, total, stopped = [], 0, None
