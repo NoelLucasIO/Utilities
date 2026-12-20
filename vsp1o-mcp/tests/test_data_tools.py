@@ -111,7 +111,7 @@ async def test_catalog_paths_are_validated(data):
 READ_TOOLS = {"ping", "list_buckets", "bucket_info", "list_objects", "list_versions", "stat_object",
               "get_object", "presign_url", "bucket_usage", "list_multipart_uploads",
               "tables_catalog_config", "tables_namespaces", "tables_list", "tables_describe",
-              "reset_auth_latch"}
+              "reset_auth_latch", "hash_objects"}
 WRITE_CALLS = {
     "put_object": {"key": "k", "content": "x"},
     "copy_object": {"source_bucket": "cmt4-m3a", "source_key": "a", "key": "b"},
@@ -180,3 +180,83 @@ async def test_list_objects_tables_keep_folders(data):
         lines = [l for l in out.splitlines() if "d/" in l]
         assert [l.split("d/")[1].split(",")[0].split(" ")[0] for l in lines] == ["a/", "b.bin", "c/"], out
         assert "folder" in lines[0] and "object" in lines[1], out
+
+
+# --- hash_objects ------------------------------------------------------------------------------
+def _body(raw: bytes):
+    import io
+
+    from botocore.response import StreamingBody
+    return StreamingBody(io.BytesIO(raw), len(raw))
+
+
+def _sha(raw: bytes) -> str:
+    import hashlib
+    return hashlib.sha256(raw).hexdigest()
+
+
+@pytest.fixture
+def serial(monkeypatch):
+    """One object at a time, so the stubbed responses come back in order."""
+    import vsp1o_mcp.tools_data as td
+    monkeypatch.setattr(td, "HASH_PARALLEL", 1)
+    return td
+
+
+async def test_hash_objects_lists_flat_and_returns_no_content(data, serial):
+    mcp, stub = data
+    stub.add_response("list_objects_v2", {"Contents": [{"Key": "p/a", "Size": 1}, {"Key": "p/s/b", "Size": 2}],
+                                          "IsTruncated": False},
+                      {"Bucket": "b", "Prefix": "p/", "MaxKeys": 1000})
+    stub.add_response("get_object", {"Body": _body(b"a")}, {"Bucket": "b", "Key": "p/a"})
+    stub.add_response("get_object", {"Body": _body(b"bb")}, {"Bucket": "b", "Key": "p/s/b"})
+    ok, r = await call(mcp, "hash_objects", bucket="b", prefix="p/")
+    assert ok, r
+    assert [(x["key"], x["size"], x["sha256"]) for x in r["rows"]] == [("p/a", 1, _sha(b"a")), ("p/s/b", 2, _sha(b"bb"))]
+    assert r["objects"] == 2 and r["bytes"] == 3 and r["next_cursor"] is None and r["stopped"] is None
+    assert "content" not in str(r)
+
+
+async def test_hash_objects_stops_at_the_byte_budget_with_a_cursor(data, serial, monkeypatch):
+    mcp, stub = data
+    monkeypatch.setattr(serial, "HASH_MAX_BYTES", 15)
+    stub.add_response("list_objects_v2", {"Contents": [{"Key": k, "Size": 10} for k in ("a", "b", "c")],
+                                          "IsTruncated": False},
+                      {"Bucket": "b", "Prefix": "", "MaxKeys": 1000, "StartAfter": "0"})
+    stub.add_response("get_object", {"Body": _body(b"x" * 10)}, {"Bucket": "b", "Key": "a"})
+    ok, r = await call(mcp, "hash_objects", bucket="b", cursor="0")
+    assert ok, r
+    assert [x["key"] for x in r["rows"]] == ["a"] and r["stopped"] == "bytes" and r["next_cursor"] == "a"
+
+
+async def test_hash_objects_versions(data, serial):
+    mcp, stub = data
+    stub.add_response("list_object_versions",
+                      {"Versions": [{"Key": "k", "VersionId": "v2", "Size": 1, "IsLatest": True},
+                                    {"Key": "k", "VersionId": "v1", "Size": 1, "IsLatest": False}],
+                       "DeleteMarkers": [{"Key": "k", "VersionId": "d1"}], "IsTruncated": False},
+                      {"Bucket": "b", "Prefix": "k", "MaxKeys": 1000})
+    stub.add_response("get_object", {"Body": _body(b"2")}, {"Bucket": "b", "Key": "k", "VersionId": "v2"})
+    stub.add_response("get_object", {"Body": _body(b"1")}, {"Bucket": "b", "Key": "k", "VersionId": "v1"})
+    ok, r = await call(mcp, "hash_objects", bucket="b", prefix="k", versions=True)
+    assert ok, r
+    assert [(x["version_id"], x["sha256"]) for x in r["rows"]] == [("v2", _sha(b"2")), ("v1", _sha(b"1"))]
+
+
+async def test_hash_objects_compare_to_reports_only_problems(data, serial):
+    mcp, stub = data
+    stub.add_response("get_object", {"Body": _body(b"a")}, {"Bucket": "b", "Key": "a"})
+    stub.add_response("get_object", {"Body": _body(b"changed")}, {"Bucket": "b", "Key": "b"})
+    stub.add_client_error("get_object", "NoSuchKey", http_status_code=404, expected_params={"Bucket": "b", "Key": "c"})
+    want = {"a": _sha(b"a"), "b": _sha(b"b"), "c": _sha(b"c")}
+    ok, r = await call(mcp, "hash_objects", bucket="b", compare_to=want)
+    assert ok, r
+    assert (r["checked"], r["match"], r["mismatch"], r["missing"]) == (3, 1, 1, 1)
+    assert [(p["key"], p["result"]) for p in r["problems"]] == [("b", "mismatch"), ("c", "missing")]
+    assert r["problems"][0]["sha256"] == _sha(b"changed")
+
+
+async def test_hash_objects_compare_to_needs_sha256_hex(data):
+    mcp, _ = data
+    ok, err = await call(mcp, "hash_objects", bucket="b", compare_to={"a": "nothex"})
+    assert not ok and "sha256" in err

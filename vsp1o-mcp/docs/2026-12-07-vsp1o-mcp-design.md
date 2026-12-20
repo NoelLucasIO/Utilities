@@ -194,6 +194,7 @@ ConfigMaps, as the builder does), `update_storage_component`, `activate_storage_
 | `ping`, `list_buckets`, `bucket_info` | versioning, Object Lock default, policy, lifecycle, tags, CORS, encryption |
 | `list_objects`, `list_versions` | prefix, delimiter, paging |
 | `stat_object`, `get_object` | head incl. retention, legal hold, checksum; size-capped text preview |
+| `hash_objects` | server-side SHA-256 of a prefix (flat), its versions, or a `{key: sha256}` map; no content returned; 10,000 objects / 10 GiB per call |
 | `get_object_tags`, `get_retention`, `get_legal_hold` | |
 | `presign` | time-limited GET URL (max 1 h) |
 | `put_object`, `copy_object`, `put_object_tags`, `set_legal_hold`, `set_retention` (compliance mode: one-way), `delete_object`, `create_bucket`, `delete_bucket` | gated per 5.2, allowlisted buckets only |

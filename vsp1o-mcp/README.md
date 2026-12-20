@@ -30,7 +30,7 @@ fault domains, encryption and KMIP. Also:
   (batch replicate, metric and trigger reconciliation), multi-region bucket aliases.
 - S3 encryption mode, KMIP servers, licences, serial number.
 
-**data (27 tools).** Buckets (`bucket_info` shows versioning, Object Lock, tags, policy, lifecycle,
+**data (28 tools).** Buckets (`bucket_info` shows versioning, Object Lock, tags, policy, lifecycle,
 CORS, encryption, replication and notifications together), objects, versions and delete markers,
 object preview, presigned URLs, usage by listing, multipart uploads, tags, legal hold, compliance
 retention, restoring an old version, and **`s3_compat_report`**: a battery of 14 S3 behaviours
@@ -38,6 +38,10 @@ retention, restoring an old version, and **`s3_compat_report`**: a battery of 14
 presigned GET, delete markers, Object Lock) run in a scratch bucket and cleaned up afterwards.
 On the 3.4.1 lab it passes 13 of 14: a GET with `If-None-Match` answers HTTP 501 instead of 304.
 S3 Tables (Iceberg REST catalog) reads are included and marked experimental.
+**`hash_objects`** reads objects in full on the server and returns only their SHA-256 (a prefix,
+flat, or every version; at most 10,000 objects and 10 GiB a call, with a cursor), or checks a
+`{key: sha256}` map and returns counts plus the keys that mismatch or are missing: an independent
+check of a migration tool's evidence. It is a read, so a read-only identity can use it.
 
 **ops (19 tools).** **`health_report`** is the one call for "is it healthy, and if not, why": nodes,
 pods, failed job pods, YugabyteDB masters and tablet servers, RabbitMQ queues, node clocks, cluster

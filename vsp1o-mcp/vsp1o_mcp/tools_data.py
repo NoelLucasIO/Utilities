@@ -30,6 +30,11 @@ Fmt = Literal["json", "markdown", "csv"]
 PREVIEW_BYTES = 256 * 1024
 MAX_PUT = 5 * 1024 * 1024
 MAX_PRESIGN = 24 * 3600
+HASH_MAX_OBJECTS = 10000          # objects per hash_objects call
+HASH_MAX_BYTES = 10 * 1024 ** 3   # bytes read per hash_objects call
+HASH_PARALLEL = 16                # objects read at once
+HASH_CHUNK = 1024 * 1024
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _SEGMENT = re.compile(r"^[A-Za-z0-9_.:%-]{1,255}$")
 
 
@@ -205,6 +210,115 @@ def register_data_tools(mcp: MCPServer, rt: Runtime) -> None:
                     "size": total, "returned_bytes": len(body), "truncated": len(body) < total,
                     "encoding": enc, "content": content}
         return await rt.run("get_object", go())
+
+    @mcp.tool()
+    async def hash_objects(bucket: str, prefix: str = "", versions: bool = False, cursor: Optional[str] = None,
+                           limit: int = 1000, compare_to: Optional[Dict[str, str]] = None,
+                           cluster: Optional[str] = None, format: Fmt = "json", redact: bool = False) -> Any:
+        """SHA-256 of objects, read in full on the server; no content is returned. Lists the prefix
+        flat (no delimiter: every object below it) after cursor, up to limit objects (max 10000)
+        and 10 GiB per call; next_cursor continues. versions=true hashes every version (delete
+        markers skipped). compare_to={key: sha256 hex} instead checks those keys (latest version)
+        and returns counts plus only the keys that mismatch or are missing."""
+        s3 = rt.s3(cluster)
+        limit = max(1, min(limit, HASH_MAX_OBJECTS))
+        if compare_to is not None:
+            if not compare_to or len(compare_to) > HASH_MAX_OBJECTS:
+                raise ToolError(f"compare_to takes 1 to {HASH_MAX_OBJECTS} keys")
+            bad = [k for k, v in compare_to.items() if not _SHA256.match(str(v).lower())]
+            if bad:
+                raise ToolError(f"compare_to values must be sha256 hex (64 characters): {bad[:5]}")
+
+        def digest(body) -> tuple:
+            h, n = hashlib.sha256(), 0
+            for chunk in iter(lambda: body.read(HASH_CHUNK), b""):
+                h.update(chunk)
+                n += len(chunk)
+            return h.hexdigest(), n
+
+        async def one(key: str, version_id: Optional[str]) -> dict:
+            kw = {"Bucket": bucket, "Key": key, **({"VersionId": version_id} if version_id else {})}
+            row = {"key": key, **({"version_id": version_id} if versions else {})}
+            try:
+                r = await s3.call("get_object", **kw)
+                sha, n = await asyncio.to_thread(digest, r["Body"])
+                return dict(row, size=n, sha256=sha)
+            except S3Error as exc:
+                return dict(row, error=exc.code)
+
+        async def run_all(items: List[tuple]) -> List[dict]:
+            sem = asyncio.Semaphore(HASH_PARALLEL)
+
+            async def guarded(it):
+                async with sem:
+                    return await one(*it)
+            return list(await asyncio.gather(*(guarded(it) for it in items)))
+
+        async def listed() -> tuple:
+            """(key, version_id, size) up to limit, and whether more exist."""
+            out: List[tuple] = []
+            token = km = vm = None
+            while len(out) < limit:
+                kw = {"Bucket": bucket, "Prefix": prefix, "MaxKeys": min(1000, limit - len(out))}
+                if versions:
+                    if km:
+                        kw.update(KeyMarker=km, **({"VersionIdMarker": vm} if vm else {}))
+                    elif cursor:
+                        kw["KeyMarker"] = cursor
+                    r = await s3.call("list_object_versions", **kw)
+                    out += [(v["Key"], v.get("VersionId"), v.get("Size") or 0) for v in r.get("Versions") or []]
+                    km, vm = r.get("NextKeyMarker"), r.get("NextVersionIdMarker")
+                else:
+                    if token:
+                        kw["ContinuationToken"] = token
+                    elif cursor:
+                        kw["StartAfter"] = cursor
+                    r = await s3.call("list_objects_v2", **kw)
+                    out += [(o["Key"], None, o.get("Size") or 0) for o in r.get("Contents") or []]
+                    token = r.get("NextContinuationToken")
+                if not r.get("IsTruncated"):
+                    return out, False
+            return out[:limit], True
+
+        async def go():
+            if compare_to is not None:
+                keys = sorted(compare_to)
+                rows = await run_all([(k, None) for k in keys])
+                res = {"checked": len(rows), "match": 0, "mismatch": 0, "missing": 0, "error": 0, "problems": []}
+                for row in rows:
+                    want = str(compare_to[row["key"]]).lower()
+                    if "sha256" in row:
+                        result = "match" if row["sha256"] == want else "mismatch"
+                    else:
+                        result = "missing" if row["error"] in ("NoSuchKey", "404", "NotFound") else "error"
+                    res[result] += 1
+                    if result != "match":
+                        res["problems"].append(dict(row, result=result, expected=want))
+                return res
+            items, more = await listed()
+            take, total, stopped = [], 0, None
+            for key, vid, size in items:
+                if take and total + size > HASH_MAX_BYTES:
+                    stopped = "bytes"
+                    break
+                take.append((key, vid))
+                total += size
+            if stopped is None and more:
+                stopped = "limit"
+            if versions and stopped and take:
+                # never split one key's versions across calls: the cursor is a key marker
+                last = take[-1][0]
+                if any(k == last for k, _, _ in items[len(take):]):
+                    take = [t for t in take if t[0] != last] or take
+            rows = await run_all(take)
+            return {"bucket": bucket, "prefix": prefix, "objects": len(rows),
+                    "bytes": sum(r.get("size", 0) for r in rows),
+                    "errors": sum(1 for r in rows if "error" in r), "rows": rows,
+                    "next_cursor": take[-1][0] if stopped and take else None, "stopped": stopped}
+        res = await rt.run("hash_objects", go())
+        if format != "json" and "rows" in res:
+            return view(cluster, res["rows"], format, redact)
+        return view(cluster, res, redact=redact)
 
     @mcp.tool()
     async def presign_url(bucket: str, key: str, expires_seconds: int = 3600,
