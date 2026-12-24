@@ -1,0 +1,36 @@
+# burst — vast.ai burst wrapper config
+# Copy to:  ~/.config/burst/config.toml   and edit.
+# Any key you omit falls back to the built-in default.
+
+[search]
+# vast.ai filter grammar (same as the website). Cheapest-first is enforced in code;
+# `order` just seeds the API sort. Add gpu_name to pin a card class.
+#   examples:
+#     "gpu_name in [RTX_5090,RTX_4090] num_gpus>=1 reliability>0.99 inet_down>500 rentable=true"
+#     "gpu_name=H100_SXM num_gpus>=1 reliability>0.99"
+query   = "gpu_name in [RTX_4090,RTX_5090] num_gpus>=1 reliability>0.98 inet_down>200 rentable=true"
+order   = "dph"      # dph = dollars/hour ascending
+max_dph = 1.50       # HARD $/hr ceiling on which offers are eligible
+
+[instance]
+# Any Docker image. Bake your serving stack into a template for fast cold-starts.
+image     = "vastai/base-image:cuda-12.4.1-auto"
+disk      = 64                       # GB
+onstart   = ""                       # local path to a provisioning script (optional)
+env       = []                       # e.g. ["-e", "HF_TOKEN=hf_xxx"]  (no spaces in values)
+ports     = []                       # e.g. ["-p", "8000:8000"]  for an OpenAI-compatible endpoint
+extra_args = []                      # any raw extra flags passed to `create instance`
+
+[limits]
+spend_ceiling     = 15.00   # HARD $ cap -> converted to a wall-clock deadline at launch
+max_hours         = 12      # absolute wall-clock cap regardless of spend
+idle_util_pct     = 10      # GPU util below this counts as idle
+idle_grace_min    = 15      # idle continuously this long -> auto-destroy
+boot_grace_min    = 45      # ignore idle this long after launch, unless the GPU has been busy
+check_interval_min = 5      # MUST match OnUnitActiveSec in burst-idle.timer
+remote_watchdog   = true    # in-instance self-destruct (kill path 3)
+remote_grace_min  = 10      # remote fires this long AFTER the local deadline
+
+[ssh]
+key  = "~/.ssh/id_ed25519"           # key registered with your vast.ai account
+opts = "-o StrictHostKeyChecking=accept-new -o ConnectTimeout=10"

@@ -1,0 +1,12 @@
+[Unit]
+Description=burst idle-check (tears down vast.ai instance on sustained GPU idle)
+# Only meaningful while an instance is tracked; the check itself no-ops otherwise.
+
+[Service]
+Type=oneshot
+# %h = user home. Adjust path if you install burst elsewhere.
+ExecStart=%h/.local/bin/burst _idle-check
+# A oneshot has no start timeout by default; a hang would stop the timer for good.
+# Must exceed a worst-case verified destroy (~13 min).
+TimeoutStartSec=20min
+Nice=10

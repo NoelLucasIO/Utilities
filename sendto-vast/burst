@@ -1,0 +1,836 @@
+#!/usr/bin/env python3
+"""
+burst — vast.ai GPU burst wrapper
+
+Spin a rented GPU up, get an endpoint, tear it down automatically.
+Three INDEPENDENT kill paths so no single failure can burn a weekend:
+
+  1. idle path      : systemd timer -> `burst _idle-check` every N min.
+                      GPU idle for the grace window  -> destroy. Idle time
+                      only counts once the GPU has been busy, or after
+                      boot_grace_min, so provisioning isn't mistaken for idle.
+  2. deadline path  : a transient systemd-run one-shot armed immediately after
+                      `create`, fires unconditionally at
+                      min(max_hours, spend_ceiling/dph). Does NOT depend on the
+                      idle timer running at all.
+  3. remote watchdog: injected into the instance's onstart. Sleeps until the
+                      deadline (+ remote_grace_min) and destroys the instance
+                      from INSIDE using vast's per-instance CONTAINER_API_KEY.
+                      Survives the local workstation rebooting, sleeping, or
+                      losing its systemd user manager.
+
+Teardown is verified: `down` retries the destroy and confirms the instance is
+gone from `show instances` before it clears state or disarms anything. A failed
+destroy leaves the remaining kill paths armed so the next one tries again.
+
+Instances are created with the label "burst", so a lost or damaged state file is
+rebuilt from the account's instance list instead of silently disarming things.
+
+Backend: the official `vastai` CLI's --raw JSON contract (stable verb-object
+surface). No REST reverse-engineering, no SDK-internal coupling.
+
+Subcommands:
+  up            search cheapest matching offer, launch, arm the kill paths
+  down          destroy the tracked + any "burst"-labelled instance, disarm timers
+  status        instance state, uptime, live $/hr, accrued cost, idle/deadline
+  ssh           ssh into the current instance
+  hold [MIN]    block the idle-killer for MIN minutes (default 60) — for batch jobs
+  _idle-check   (internal) called by the systemd timer
+  _reap ID      (internal) called by the deadline transient; unconditional destroy
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# Paths / constants
+# ---------------------------------------------------------------------------
+# pipx installs `vastai` here, and systemd user units often lack it on PATH.
+os.environ["PATH"] = f"{os.environ.get('PATH', os.defpath)}:{Path.home()}/.local/bin"
+
+XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+XDG_STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+CONFIG_PATH = XDG_CONFIG / "burst" / "config.toml"
+STATE_DIR = XDG_STATE / "burst"
+STATE_PATH = STATE_DIR / "current.json"
+LOG_PATH = STATE_DIR / "burst.log"
+LOCK_PATH = STATE_DIR / "burst.lock"
+KNOWN_HOSTS = STATE_DIR / "known_hosts"  # per instance: vast reuses IP:port pairs
+
+IDLE_UNIT = "burst-idle.timer"          # user unit, installed separately
+DEADLINE_UNIT_PREFIX = "burst-deadline" # transient units armed via systemd-run
+LABEL = "burst"                         # how our instances are found without state
+WATCHDOG_MARKER = "/tmp/burst-watchdog.armed"
+WATCHDOG_LOG = "/var/log/burst-watchdog.log"
+ONSTART_GENERATED = "onstart.generated.sh"   # written into STATE_DIR at `up`
+
+DESTROY_ATTEMPTS = 5            # destroy retries inside one `down`
+DESTROY_VERIFY_SEC = 90         # how long to wait for the instance to vanish
+API_TIMEOUT = 120               # seconds, any vastai call
+SSH_TIMEOUT = 30                # seconds, any whole ssh command
+
+DEFAULTS = {
+    "search": {
+        # vast.ai filter grammar; edit freely. Cheapest-first is enforced below.
+        "query": "num_gpus>=1 reliability>0.98 inet_down>200 rentable=true",
+        "order": "dph",
+        "max_dph": 2.00,        # hard $/hr ceiling on offer selection
+    },
+    "instance": {
+        "image": "vastai/base-image:cuda-12.4.1-auto",
+        "disk": 64,
+        "onstart": "",          # local path to a provisioning script (optional)
+        "env": [],              # e.g. ["-e", "HF_TOKEN=..."]
+        "ports": [],            # e.g. ["-p", "8000:8000"]
+        "extra_args": [],       # any raw extra args to `create instance`
+    },
+    "limits": {
+        "spend_ceiling": 15.00, # hard $ cap -> converted to wall-clock at launch
+        "max_hours": 12,        # absolute cap regardless of spend
+        "idle_util_pct": 10,    # GPU util below this = idle
+        "idle_grace_min": 15,   # idle this long -> auto-destroy
+        "boot_grace_min": 45,   # don't count idle before this, unless GPU was busy
+        "check_interval_min": 5,
+        "remote_watchdog": True,  # in-instance self-destruct (kill path 3)
+        "remote_grace_min": 10,   # remote fires this long AFTER the local deadline
+    },
+    "ssh": {
+        "key": "~/.ssh/id_ed25519",
+        "opts": "-o StrictHostKeyChecking=accept-new -o ConnectTimeout=10",
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+def log(msg: str) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    line = f"{stamp}  {msg}"
+    with LOG_PATH.open("a") as fh:
+        fh.write(line + "\n")
+    print(line, file=sys.stderr)
+
+
+def die(msg: str, code: int = 1) -> "None":
+    log(f"ERROR: {msg}")
+    sys.exit(code)
+
+
+def deep_merge(base: dict, over: dict) -> dict:
+    out = dict(base)
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load_config() -> dict:
+    cfg = DEFAULTS
+    if CONFIG_PATH.exists():
+        with CONFIG_PATH.open("rb") as fh:
+            cfg = deep_merge(DEFAULTS, tomllib.load(fh))
+    return cfg
+
+
+def read_state() -> dict | None:
+    """The tracked instance, or None if there is none or the file is damaged."""
+    try:
+        st = json.loads(STATE_PATH.read_text())
+        return st if {"instance_id", "started_at", "deadline_at"} <= st.keys() else None
+    except (FileNotFoundError, ValueError, AttributeError):
+        return None
+
+
+@contextlib.contextmanager
+def state_lock():
+    """Hold only around read-modify-write of the state file, never across I/O."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with LOCK_PATH.open("w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+
+
+def write_state(state: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2))
+    tmp.replace(STATE_PATH)
+
+
+def clear_state(instance_id: int) -> bool:
+    """Drop state for this instance (or a damaged file). False if another is tracked."""
+    with state_lock():
+        st = read_state()
+        if st and st["instance_id"] != instance_id:
+            return False
+        STATE_PATH.unlink(missing_ok=True)
+        return True
+
+
+def vastai() -> str:
+    exe = shutil.which("vastai") or shutil.which("vast")
+    if not exe:
+        die("`vastai` CLI not found on PATH. Install: pipx install vastai  "
+            "(then: vastai set api-key <KEY>)")
+    return exe
+
+
+def vast(*args: str) -> object:
+    """Run a vastai command and return its parsed JSON; die on failure."""
+    cmd = [vastai(), *args, "--raw"]
+    # Name only the verb in errors: args can carry secrets from [instance].env.
+    verb = " ".join(args[:2])
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=API_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        die(f"vastai {verb} timed out after {API_TIMEOUT}s")
+    if proc.returncode != 0:
+        die(f"vastai {verb} failed (rc={proc.returncode}): "
+            f"{proc.stderr.strip() or proc.stdout.strip()}")
+    out = proc.stdout.strip()
+    if not out:
+        return {}
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        die(f"could not parse JSON from `vastai {verb}`:\n{out[:500]}")
+
+
+def systemctl_user(*args: str, check: bool = False) -> subprocess.CompletedProcess:
+    return subprocess.run(["systemctl", "--user", *args],
+                          capture_output=True, text=True, check=check)
+
+
+# ---------------------------------------------------------------------------
+# Instance lookups
+# ---------------------------------------------------------------------------
+def list_instances() -> list[dict] | None:
+    """All instances on the account, or None if the API call failed.
+
+    Unlike vast(), never dies and never mistakes an API error for an empty
+    list: callers deciding "is it gone?" must be able to tell the difference.
+    """
+    exe = shutil.which("vastai") or shutil.which("vast")
+    if not exe:
+        return None
+    try:
+        proc = subprocess.run([exe, "show", "instances", "--raw"],
+                              capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return None
+    if proc.returncode != 0:
+        return None
+    out = proc.stdout.strip()
+    try:
+        data = json.loads(out)      # blank output is a failure, not "no instances"
+    except json.JSONDecodeError:
+        return None
+    rows = data if isinstance(data, list) else data.get("instances")
+    if isinstance(rows, dict):
+        rows = [rows]
+    return rows if isinstance(rows, list) else None
+
+
+def instance_gone(instance_id: int) -> bool | None:
+    """True = confirmed absent, False = still listed, None = couldn't tell."""
+    rows = list_instances()
+    if rows is None:
+        return None
+    return not any(r.get("id") == instance_id for r in rows)
+
+
+def destroy_verified(instance_id: int) -> bool:
+    """Destroy with retries; return True only once absence is CONFIRMED."""
+    for attempt in range(1, DESTROY_ATTEMPTS + 1):
+        exe = shutil.which("vastai") or shutil.which("vast")
+        if exe:
+            try:
+                proc = subprocess.run([exe, "destroy", "instance", str(instance_id)],
+                                      # Answers the CLI's confirmation prompt. Not `-y`:
+                                      # CLI versions without the prompt reject the flag.
+                                      input="y\n", capture_output=True, text=True, timeout=60)
+                if proc.returncode != 0:
+                    log(f"destroy attempt {attempt}/{DESTROY_ATTEMPTS} rc={proc.returncode}: "
+                        f"{(proc.stderr or proc.stdout).strip()[:200]}")
+            except subprocess.TimeoutExpired:
+                log(f"destroy attempt {attempt}/{DESTROY_ATTEMPTS} timed out")
+        else:
+            log("destroy: vastai CLI not on PATH")
+        # Don't trust the destroy rc either way (already-gone also errors);
+        # trust only `show instances`.
+        deadline = time.time() + DESTROY_VERIFY_SEC / DESTROY_ATTEMPTS
+        while time.time() < deadline:
+            gone = instance_gone(instance_id)
+            if gone:
+                return True
+            time.sleep(5)
+        time.sleep(min(2 ** attempt, 30))
+    return False
+
+
+def find_instance(instance_id: int) -> dict | None:
+    """The live vast instance with this id; None if absent or the API failed."""
+    return next((r for r in list_instances() or [] if r.get("id") == instance_id), None)
+
+
+def ssh_target(instance_id: int) -> tuple[str, int] | None:
+    """(host, port), direct if mapped, else via vast's proxy. None if not ready.
+
+    Not `vastai ssh-url`: it caches failures, so asking too early can stick.
+    """
+    inst = find_instance(instance_id) or {}
+    try:
+        direct = (inst.get("ports") or {}).get("22/tcp")
+        if direct:
+            return inst["public_ipaddr"].strip(), int(direct[0]["HostPort"])
+        return inst["ssh_host"], int(inst["ssh_port"])
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def ssh_cmd(tgt: tuple[str, int], cfg: dict) -> list[str]:
+    host, port = tgt
+    return ["ssh", "-i", os.path.expanduser(cfg["ssh"]["key"]), "-p", str(port),
+            "-o", f"UserKnownHostsFile={KNOWN_HOSTS}",
+            *shlex.split(cfg["ssh"]["opts"]), f"root@{host}"]
+
+
+def ssh_read(instance_id: int, cfg: dict, remote: str) -> tuple[str | None, str]:
+    """(stdout, "") of a remote command, or (None, reason) if it failed or hung."""
+    tgt = ssh_target(instance_id)
+    if not tgt:
+        return None, "no SSH address from vast yet"
+    try:
+        proc = subprocess.run([*ssh_cmd(tgt, cfg), remote], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=SSH_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return None, f"ssh gave no answer in {SSH_TIMEOUT}s"
+    if proc.returncode != 0:
+        err = (proc.stderr.strip() or proc.stdout.strip()).splitlines()
+        return None, f"ssh rc={proc.returncode}: {err[-1][:200] if err else 'no output'}"
+    return proc.stdout.strip(), ""
+
+
+def remote_gpu_util(state: dict, cfg: dict) -> tuple[int | None, str]:
+    """SSH in and read max GPU utilization %, or (None, reason)."""
+    out, why = ssh_read(state["instance_id"], cfg,
+                   "nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits")
+    utils = [int(x) for x in (out or "").split() if x.isdigit()]
+    return (max(utils), "") if utils else (None, why or f"nvidia-smi said {out!r}")
+
+
+# ---------------------------------------------------------------------------
+# Remote watchdog (kill path 3)
+# ---------------------------------------------------------------------------
+WATCHDOG_TEMPLATE = r'''#!/usr/bin/env bash
+# ---- burst remote watchdog (kill path 3) -- injected by `burst up` ----
+# Destroys THIS instance from inside at a fixed epoch, using vast's
+# per-instance CONTAINER_API_KEY. Independent of the launching workstation.
+BURST_KILL_AT=__KILL_AT__
+(
+  exec >>__WD_LOG__ 2>&1
+  # onstart normally has these; fall back to PID 1's environment if not.
+  if [ -z "${CONTAINER_ID:-}" ] || [ -z "${CONTAINER_API_KEY:-}" ]; then
+    eval "$(tr '\0' '\n' </proc/1/environ | grep -E '^CONTAINER_(ID|API_KEY)=' | sed 's/^/export /')"
+  fi
+  if [ -z "${CONTAINER_ID:-}" ] || [ -z "${CONTAINER_API_KEY:-}" ]; then
+    echo "$(date -Is) FAIL: CONTAINER_ID/CONTAINER_API_KEY not present"
+    echo "FAIL no-container-env" >__MARKER__; exit 1
+  fi
+  if ! command -v vastai >/dev/null 2>&1; then
+    pip install -q vastai 2>/dev/null || pip install -q --break-system-packages vastai || true
+  fi
+  if ! command -v vastai >/dev/null 2>&1; then
+    echo "$(date -Is) FAIL: could not install vastai CLI"
+    echo "FAIL no-vastai-cli" >__MARKER__; exit 1
+  fi
+  echo "ARMED $BURST_KILL_AT" >__MARKER__
+  echo "$(date -Is) armed: destroy instance $CONTAINER_ID at epoch $BURST_KILL_AT"
+  while [ "$(date +%s)" -lt "$BURST_KILL_AT" ]; do sleep 30; done
+  echo "$(date -Is) deadline reached -> destroying $CONTAINER_ID"
+  while :; do
+    # piped "y" answers the confirmation prompt on any CLI version
+    echo y | vastai destroy instance "$CONTAINER_ID" --api-key "$CONTAINER_API_KEY" && sleep 60
+    echo "$(date -Is) still alive, retrying destroy"; sleep 30
+  done
+) </dev/null &
+disown || true
+# ---- end burst remote watchdog ----
+'''
+
+
+def build_onstart(cfg: dict, kill_at: int) -> str | None:
+    """Write the onstart actually sent to vast: watchdog + user's script.
+
+    Returns the path, or None if there is nothing to send.
+    """
+    user_path = cfg["instance"]["onstart"]
+    user_body = ""
+    if user_path:
+        up = Path(os.path.expanduser(user_path))
+        if not up.is_file():
+            die(f"[instance].onstart not found: {up}")
+        user_body = up.read_text()
+    if not cfg["limits"].get("remote_watchdog", True):
+        return str(Path(os.path.expanduser(user_path))) if user_path else None
+    wd = (WATCHDOG_TEMPLATE
+          .replace("__KILL_AT__", str(int(kill_at)))
+          .replace("__WD_LOG__", WATCHDOG_LOG)
+          .replace("__MARKER__", WATCHDOG_MARKER))
+    if user_body:
+        # drop the user's shebang; ours is first
+        lines = user_body.splitlines()
+        if lines and lines[0].startswith("#!"):
+            lines = lines[1:]
+        wd += "\n# ---- user onstart: " + user_path + " ----\n" + "\n".join(lines) + "\n"
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    out = STATE_DIR / ONSTART_GENERATED
+    out.write_text(wd)
+    return str(out)
+
+
+def remote_watchdog_status(state: dict, cfg: dict) -> str:
+    """Read the in-instance marker: 'ARMED <epoch>', 'FAIL <why>', or 'unknown'."""
+    out, why = ssh_read(state["instance_id"], cfg, f"cat {WATCHDOG_MARKER}")
+    return out or f"NOT CONFIRMED ({why or 'marker is empty'})"
+
+
+# ---------------------------------------------------------------------------
+# Timer arming
+# ---------------------------------------------------------------------------
+def arm_idle_timer() -> None:
+    r = systemctl_user("start", IDLE_UNIT)
+    if r.returncode != 0:
+        log(f"WARN: could not start {IDLE_UNIT} ({r.stderr.strip()}). "
+            f"Idle-kill inactive until you `systemctl --user enable --now {IDLE_UNIT}`.")
+
+
+def disarm_idle_timer() -> None:
+    systemctl_user("stop", IDLE_UNIT)
+
+
+def arm_deadline(deadline_sec: int, instance_id: int) -> None:
+    """Arm an INDEPENDENT transient one-shot that reaps at the hard deadline."""
+    unit = f"{DEADLINE_UNIT_PREFIX}-{instance_id}"
+    self_path = os.path.abspath(__file__)
+    r = subprocess.run(
+        ["systemd-run", "--user", f"--unit={unit}",
+         f"--on-active={deadline_sec}",
+         "--description=burst hard spend/time ceiling reaper",
+         sys.executable, self_path, "_reap", str(instance_id)],
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        log(f"WARN: could not arm deadline reaper ({r.stderr.strip()}). "
+            f"Falling back to in-band deadline enforcement only.")
+
+
+def disarm_deadline(instance_id: int) -> None:
+    # Timer only: when the reaper is what called us, stopping its .service
+    # would kill this process mid-teardown.
+    systemctl_user("stop", f"{DEADLINE_UNIT_PREFIX}-{instance_id}.timer")
+
+
+# ---------------------------------------------------------------------------
+# Cost helpers
+# ---------------------------------------------------------------------------
+def accrued_cost(state: dict, live_dph: float | None) -> float:
+    dph = live_dph if live_dph else state.get("dph", 0.0)
+    hours = (time.time() - state["started_at"]) / 3600.0
+    return dph * hours
+
+
+def fmt_dur(sec: float) -> str:
+    sec = int(max(sec, 0))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}h{m:02d}m{s:02d}s"
+
+
+def deadline_seconds(dph: float, cfg: dict) -> int:
+    """Hard spend ceiling -> wall clock, capped by max_hours."""
+    lim = cfg["limits"]
+    return int(min(float(lim["spend_ceiling"]) / dph, float(lim["max_hours"])) * 3600)
+
+
+def new_state(instance_id: int, dph: float, gpu: str, started_at: float, cfg: dict) -> dict:
+    lim = cfg["limits"]
+    return {
+        "instance_id": instance_id,
+        "dph": dph,
+        "gpu": gpu,
+        "started_at": started_at,
+        "deadline_at": started_at + deadline_seconds(dph, cfg),
+        "remote_kill_at": None,
+        "idle_util_pct": int(lim["idle_util_pct"]),
+        "idle_grace_min": int(lim["idle_grace_min"]),
+        "boot_grace_min": int(lim["boot_grace_min"]),
+        "check_interval_min": int(lim["check_interval_min"]),
+        "idle_streak": 0,
+        "seen_busy": False,
+        "seen_util": False,     # has the GPU ever been readable?
+        "hold_until": 0,
+    }
+
+
+def recover_state(inst: dict, cfg: dict) -> dict:
+    """Rebuild lost state from the instance itself, so it is still tracked."""
+    st = new_state(inst["id"], float(inst.get("dph_total") or cfg["search"]["max_dph"]),
+                   f"{inst.get('num_gpus', '?')}x {inst.get('gpu_name', '?')}",
+                   float(inst.get("start_date") or time.time()), cfg)
+    st["seen_util"] = True      # unknown, so assume it worked: never reap as dead
+    with state_lock():
+        write_state(st)
+    log(f"state was missing or damaged; recovered instance {inst['id']} by label.")
+    return st
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+def cmd_up(args, cfg) -> None:
+    if read_state():
+        die("an instance is already tracked. `burst status` or `burst down` first.")
+    rows = list_instances()
+    if rows is None:
+        die("cannot list instances; not launching something that couldn't be tracked.")
+    if any(r.get("label") == LABEL for r in rows):
+        die(f"an untracked '{LABEL}' instance is running. `burst down` destroys it.")
+
+    q = cfg["search"]["query"]
+    max_dph = float(cfg["search"]["max_dph"])
+    order = cfg["search"]["order"]
+
+    log(f"searching offers: '{q}' (order {order}, ceiling ${max_dph:.2f}/hr)")
+    # --storage: price the disk we will rent, or the spend cap is computed too low
+    offers = vast("search", "offers", q, "-o", order, "--limit", "20",
+                  "--storage", str(cfg["instance"]["disk"]))
+    if isinstance(offers, dict):
+        offers = offers.get("offers", [])
+    # keep only offers at/under the price ceiling; pick cheapest
+    affordable = [o for o in offers if float(o.get("dph_total", 1e9)) <= max_dph]
+    if not affordable:
+        die(f"no offers at or under ${max_dph:.2f}/hr for query '{q}'. "
+            f"Loosen [search].query or raise max_dph.")
+    affordable.sort(key=lambda o: float(o.get("dph_total", 1e9)))
+    pick = affordable[0]
+    offer_id = pick["id"]
+    dph = float(pick["dph_total"])
+    gpu = pick.get("gpu_name", "?")
+    ngpu = pick.get("num_gpus", "?")
+    log(f"selected offer {offer_id}: {ngpu}x {gpu} @ ${dph:.3f}/hr "
+        f"(reliability {pick.get('reliability2', pick.get('reliability','?'))})")
+
+    max_hours = float(cfg["limits"]["max_hours"])
+    deadline_sec = deadline_seconds(dph, cfg)
+
+    # Deadline is anchored BEFORE create, so it can only err early, never late.
+    launch_t = time.time()
+    deadline_at = launch_t + deadline_sec
+    use_wd = bool(cfg["limits"].get("remote_watchdog", True))
+    remote_kill_at = int(deadline_at + 60 * float(cfg["limits"].get("remote_grace_min", 10)))
+
+    create = ["create", "instance", str(offer_id),
+              "--image", cfg["instance"]["image"],
+              "--disk", str(cfg["instance"]["disk"]),
+              "--label", LABEL, "--ssh", "--direct"]
+    onstart = build_onstart(cfg, remote_kill_at)
+    if onstart:
+        create += ["--onstart", onstart]
+    docker_opts = [*cfg["instance"]["env"], *cfg["instance"]["ports"]]
+    if docker_opts:
+        create += ["--env", " ".join(docker_opts)]   # the CLI takes one string
+    create += list(cfg["instance"]["extra_args"])
+
+    # Armed before create: if we die before state is written, the idle check
+    # finds the instance by label and takes over.
+    arm_idle_timer()
+    KNOWN_HOSTS.unlink(missing_ok=True)
+    log("launching...")
+    res = vast(*create)
+    if not res.get("success"):
+        die(f"create failed: {res}")
+    instance_id = res.get("new_contract") or res.get("id")
+    if not instance_id:
+        die(f"create returned no contract id: {res}")
+
+    state = new_state(instance_id, dph, f"{ngpu}x {gpu}", launch_t, cfg)
+    if use_wd:
+        state["remote_kill_at"] = remote_kill_at
+    with state_lock():
+        write_state(state)
+    # Arm BOTH local kill paths before anything that can block or be
+    # interrupted. A Ctrl-C during the boot wait below must not leave a
+    # billing instance with nothing armed against it.
+    arm_deadline(deadline_sec, instance_id)
+    arm_idle_timer()
+    log(f"contract {instance_id} created; kill paths armed. waiting for 'running'...")
+
+    # wait for running state (up to ~4 min)
+    host = port = None
+    for _ in range(48):
+        inst = find_instance(instance_id)
+        if inst and inst.get("actual_status") == "running":
+            tgt = ssh_target(instance_id)
+            if tgt:
+                host, port = tgt
+                break
+        time.sleep(5)
+
+    wd_status = "disabled"
+    if use_wd:
+        wd_status = "unknown (instance not reachable yet)"
+        if host:
+            # onstart runs async after sshd; give the marker a moment to land
+            for _ in range(12):
+                wd_status = remote_watchdog_status(state, cfg)
+                if wd_status.startswith(("ARMED", "FAIL")):
+                    break
+                time.sleep(5)
+        if wd_status.startswith("FAIL"):
+            log(f"WARN: remote watchdog FAILED to arm: {wd_status}. "
+                f"Local kill paths still armed.")
+        elif not wd_status.startswith("ARMED"):
+            log(f"WARN: remote watchdog not confirmed: {wd_status}. If the instance "
+                f"doesn't come good, `burst down` and try another.")
+
+    print()
+    print(f"  instance : {instance_id}  ({state['gpu']} @ ${dph:.3f}/hr)")
+    if host:
+        key = cfg["ssh"]["key"]
+        print(f"  ssh      : ssh -i {key} -p {port} root@{host}")
+        print(f"  endpoint : {host}  (map ports in [instance].ports as needed)")
+    else:
+        print("  ssh      : not ready yet — `burst status` in a minute")
+    print(f"  ceiling  : ${cfg['limits']['spend_ceiling']:.2f}  "
+          f"-> hard kill in {fmt_dur(deadline_sec)} "
+          f"(min of spend-cap and {max_hours:g}h)")
+    print(f"  idle-kill: >{state['idle_grace_min']}m under "
+          f"{state['idle_util_pct']}% GPU  (every {state['check_interval_min']}m, "
+          f"once busy or after {state['boot_grace_min']}m)")
+    if use_wd:
+        print(f"  watchdog : {wd_status}  (remote self-destruct "
+              f"{fmt_dur(remote_kill_at - time.time())} from now)")
+    print("  hold     : `burst hold 120`  to pause idle-kill for a batch job")
+    print()
+
+
+def teardown(iid: int) -> bool:
+    """Destroy one instance; only if that is confirmed, disarm and clear state."""
+    st = read_state()
+    st = st if st and st["instance_id"] == iid else None
+    # Tolerant lookup: a flaky API must not stop us from even TRYING to destroy
+    # (the deadline reaper fires once; dying here would waste it).
+    inst = find_instance(iid)
+
+    log(f"destroying instance {iid} ...")
+    if not destroy_verified(iid):
+        # Do NOT clear state or disarm anything: the idle timer's in-band
+        # backstop retries every interval, and the remote watchdog is still
+        # counting down inside the instance.
+        log(f"ERROR: could NOT confirm instance {iid} is destroyed after "
+            f"{DESTROY_ATTEMPTS} attempts. State and remaining kill paths left armed; "
+            f"check https://cloud.vast.ai/instances/ NOW.")
+        return False
+    log(f"confirmed: instance {iid} no longer listed.")
+    if st:
+        spent = accrued_cost(st, float((inst or {}).get("dph_total") or 0) or None)
+        log(f"down complete. {st.get('gpu', '?')}: est spend ${spent:.2f} "
+            f"over {fmt_dur(time.time() - st['started_at'])}")
+    if clear_state(iid):
+        disarm_idle_timer()
+    disarm_deadline(iid)
+    return True
+
+
+def cmd_down(args, cfg) -> None:
+    st = read_state()
+    rows = list_instances()
+    if rows is None and not st:
+        die("nothing tracked, and the vast API is unreachable, so strays can't be "
+            "ruled out. Check https://cloud.vast.ai/instances/.", code=2)
+    ids = {r["id"] for r in rows or [] if r.get("label") == LABEL}
+    if st:
+        ids.add(st["instance_id"])
+    if not ids:
+        log(f"nothing tracked, and no '{LABEL}' instances on the account.")
+        disarm_idle_timer()
+        return
+    if not all([teardown(i) for i in sorted(ids)]):
+        sys.exit(2)
+
+
+def cmd_status(args, cfg) -> None:
+    st = read_state()
+    if not st:
+        print("no active burst instance.")
+        return
+    inst = find_instance(st["instance_id"])
+    live_dph = float(inst.get("dph_total", st["dph"])) if inst else None
+    status = inst.get("actual_status", "unknown") if inst else "gone, or API unreachable"
+    spent = accrued_cost(st, live_dph)
+    dur = time.time() - st["started_at"]
+    remain = st["deadline_at"] - time.time()
+    util, why = None, "not running"
+    if inst and status == "running":
+        util, why = remote_gpu_util(st, cfg)
+
+    print()
+    print(f"  instance : {st['instance_id']}  [{status}]")
+    print(f"  gpu      : {st.get('gpu','?')}  @ ${(live_dph or st['dph']):.3f}/hr")
+    print(f"  uptime   : {fmt_dur(dur)}")
+    print(f"  spent    : ~${spent:.2f}")
+    print("  gpu util : " + (f"{util}%" if util is not None else f"n/a ({why})")
+          + f"   (idle streak {st.get('idle_streak', 0)})")
+    print(f"  deadline : hard kill in {fmt_dur(remain)}")
+    if st.get("hold_until", 0) > time.time():
+        print(f"  hold     : idle-kill paused for {fmt_dur(st['hold_until'] - time.time())}")
+    if st.get("remote_kill_at"):
+        wd = remote_watchdog_status(st, cfg) if (inst and status == "running") else "n/a"
+        print(f"  watchdog : {wd}  (remote kill in "
+              f"{fmt_dur(st['remote_kill_at'] - time.time())})")
+    if inst:
+        tgt = ssh_target(st["instance_id"])
+        if tgt:
+            print(f"  ssh      : ssh -i {cfg['ssh']['key']} -p {tgt[1]} root@{tgt[0]}")
+    print()
+
+
+def cmd_ssh(args, cfg) -> None:
+    st = read_state()
+    if not st:
+        die("no active instance.")
+    tgt = ssh_target(st["instance_id"])
+    if not tgt:
+        die("instance not reachable yet.")
+    os.execvp("ssh", ssh_cmd(tgt, cfg))
+
+
+def cmd_hold(args, cfg) -> None:
+    with state_lock():
+        st = read_state()
+        if st:
+            st["hold_until"] = time.time() + args.minutes * 60
+            st["idle_streak"] = 0
+            write_state(st)
+    if not st:
+        die("no active instance.")
+    log(f"hold set: idle-kill paused for {args.minutes}m "
+        f"(hard deadline still in {fmt_dur(st['deadline_at'] - time.time())}).")
+
+
+def cmd_idle_check(args, cfg) -> None:
+    """Called by the systemd timer. Reaps on sustained idle."""
+    st = read_state()
+    # in-band deadline backstop (in case the transient reaper was never armed)
+    if st and time.time() >= st["deadline_at"]:
+        log("deadline reached (in-band backstop) -> tearing down.")
+        sys.exit(0 if teardown(st["instance_id"]) else 2)
+
+    rows = list_instances()
+    if rows is None:
+        log("idle-check: vast API unreachable; skipping this interval.")
+        return
+    if not st:
+        inst = next((r for r in rows if r.get("label") == LABEL), None)
+        if not inst:
+            disarm_idle_timer()
+            return
+        st = recover_state(inst, cfg)
+    iid = st["instance_id"]
+    inst = next((r for r in rows if r.get("id") == iid), None)
+    if not inst:
+        log("tracked instance confirmed gone (remote watchdog or manual destroy) "
+            "— clearing state and disarming.")
+        disarm_deadline(iid)
+        if clear_state(iid):
+            disarm_idle_timer()
+        return
+    if inst.get("actual_status") != "running":
+        return  # still booting; don't count as idle
+
+    util, why = remote_gpu_util(st, cfg)
+    if util is None and st.get("seen_util", True):
+        # It worked before -> DON'T assume idle (would risk killing live work).
+        log(f"idle-check: GPU util unreadable ({why}); skipping this interval.")
+        return
+    # Never readable at all: a dead machine. Counts as idle, after boot grace.
+
+    # Re-read under the lock: `burst hold` or `down` may have run during the SSH.
+    with state_lock():
+        st = read_state()
+        if not st or st["instance_id"] != iid:
+            return
+        busy = util is not None and util >= st["idle_util_pct"]
+        st["seen_util"] = st.get("seen_util", True) or util is not None
+        st["seen_busy"] = st["seen_busy"] or busy
+        booted = (st["seen_busy"]
+                  or time.time() >= st["started_at"] + 60 * st["boot_grace_min"])
+        held = time.time() < st["hold_until"]
+        st["idle_streak"] = 0 if busy or held or not booted else st["idle_streak"] + 1
+        write_state(st)
+
+    grace_intervals = max(1, round(st["idle_grace_min"] / st["check_interval_min"]))
+    note = " (held)" if held else "" if booted else " (boot grace)"
+    reading = f"util={util}%" if util is not None else f"never reachable ({why})"
+    log(f"idle-check: {reading} streak={st['idle_streak']}/{grace_intervals}{note}")
+    if st["idle_streak"] >= grace_intervals:
+        log(f"{'idle' if util is not None else 'unreachable'} "
+            f"{st['idle_grace_min']}m -> tearing down.")
+        sys.exit(0 if teardown(iid) else 2)
+
+
+def cmd_reap(args, cfg) -> None:
+    """Called by the independent deadline transient. Unconditional teardown.
+
+    Takes the id as an argument so it works without a readable state file.
+    """
+    log("DEADLINE reaper fired -> unconditional teardown.")
+    sys.exit(0 if teardown(args.instance_id) else 2)
+
+
+# ---------------------------------------------------------------------------
+# Entry
+# ---------------------------------------------------------------------------
+def main() -> None:
+    p = argparse.ArgumentParser(prog="burst", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("up", help="launch cheapest matching GPU + arm kill paths")
+    sub.add_parser("down", help="destroy current instance + disarm timers")
+    sub.add_parser("status", help="show instance, uptime, spend, idle/deadline")
+    sub.add_parser("ssh", help="ssh into the current instance")
+    hold = sub.add_parser("hold", help="pause idle-kill for a batch job")
+    hold.add_argument("minutes", nargs="?", type=int, default=60)
+    sub.add_parser("_idle-check")   # internal
+    reap = sub.add_parser("_reap")  # internal
+    reap.add_argument("instance_id", type=int)
+
+    args = p.parse_args()
+    cfg = load_config()
+
+    dispatch = {
+        "up": cmd_up, "down": cmd_down, "status": cmd_status, "ssh": cmd_ssh,
+        "hold": cmd_hold, "_idle-check": cmd_idle_check, "_reap": cmd_reap,
+    }
+    dispatch[args.cmd](args, cfg)
+
+
+if __name__ == "__main__":
+    main()

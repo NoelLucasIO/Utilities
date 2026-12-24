@@ -1,0 +1,13 @@
+[Unit]
+Description=burst idle-check timer (every 5 min)
+# Started by `burst up`, stopped by `burst down`.
+
+[Timer]
+OnActiveSec=5min
+OnUnitActiveSec=5min
+AccuracySec=30s
+# NOTE: keep this interval in sync with [limits].check_interval_min in config.toml.
+# The grace window = idle_grace_min / check_interval_min intervals.
+
+[Install]
+WantedBy=timers.target
